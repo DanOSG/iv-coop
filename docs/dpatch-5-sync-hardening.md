@@ -6,13 +6,13 @@
 
 The supported native-internals target is **GTA IV Complete Edition 1.2.0.59, Windows x86**. No game executable, disassembly dump, player logs, account identifiers, compiled ASI/PDB, dependencies or release ZIPs are included in this PR.
 
-The latest user feedback still includes police pop-in/duplicates, missing client wanted stars, disappearing shooting after repeated reconnects, poor relative movement, missing in-car shooting presentation, unwanted passenger window-breaking, and host pause/menu disconnects. These are **open issues**, not silently counted as fixed here. Mission work is currently deferred; a later report specifically says Roman loaded for the client but the host remained loading.
+**The user tested DPatch5 with a friend on two separate PCs.** Their gameplay testing found police pop-in/duplicates, missing client wanted stars, disappearing shooting after repeated reconnects, poor relative movement, missing in-car shooting presentation, unwanted passenger window-breaking, and host pause/menu disconnects. These are **open issues**, not silently counted as fixed here. Mission work is currently deferred; a later report specifically says Roman loaded for the client but the host remained loading.
 
 ## Why this patch exists
 
 There were multiple overlapping state writers and incomplete lifecycles: the legacy player-vehicle synchronizer and entity vehicles could both control a car; delayed ownership snapshots could rewind a new driver; ordinary sync-owned NPCs were mistaken for protected mission actors; native passenger queries and missing private groups could crash vehicle entry; ordinary NPC damage had no sufficiently explicit authoritative event path; and a shared wanted maximum was assigned to unrelated players.
 
-The patch attempts to make those ownership and event boundaries explicit. Native GTA behavior and new gameplay regressions still require review and actual two-PC validation.
+The patch attempts to make those ownership and event boundaries explicit. The user's two-PC gameplay testing is real test coverage and revealed the unresolved issues listed above. Those issues still require diagnosis and follow-up verification after fixes; this must not be described as an absence of two-PC testing.
 
 ## 1. One production vehicle synchronization path
 
@@ -134,6 +134,14 @@ New engine-independent `SeatLedger` and message81 implement host decisions for R
 
 ## Validation and review commands
 
+### User gameplay testing on two PCs
+
+The user and a friend played the patch on two separate PCs and reported the concrete gameplay failures documented in this PR. This is actual multiplayer gameplay testing, not just a build or unit test. It does not establish that every implemented change works; it establishes that the listed failures remain observable in play. In the Roman scenario, the client loaded while the host remained stuck loading.
+
+### Assistant-run build and policy checks
+
+The assistant did not independently run two GTA instances or perform a separate two-PC gameplay session. Its checks are separate from, and do not replace or negate, the user's gameplay testing.
+
 Completed during development:
 
 - Win32 RelWithDebInfo ASI builds with VS2022. During PR preparation the ASI, headless bot and all six CMake test executables compiled successfully; no extra network/game test run was started.
@@ -141,7 +149,7 @@ Completed during development:
 - The current vehicle policy regression checked15/30/60/144/240FPS damping, q/-q, invalid rotations, timestamp/hitch handling and one-time lease release. This is pure math/policy coverage, not an actual vehicle simulator.
 - Local release PE32 x86, version branding, ASI/PDB GUID+age pairing, UTF-8 manifest, ZIP CRC/entries/exact bytes were checked. Compiled artifacts are intentionally not committed here.
 
-**Not claimed:** a full passing ENet integration suite on protocol9, GTA validation on two PCs, a Roman mission pass, elimination of all police duplicates, full native personal-wanted correctness, all drive-by animations, or a full host-only city.
+**Not claimed:** a full passing ENet integration suite on protocol9, an additional independent two-PC session performed by the assistant, a Roman mission pass, elimination of all police duplicates, full native personal-wanted correctness, all drive-by animations, or a full host-only city. The user's two-PC gameplay testing is explicitly acknowledged above; the draft status reflects its unresolved findings, not a lack of user testing.
 
 Suggested review build (does not install into GTA):
 
