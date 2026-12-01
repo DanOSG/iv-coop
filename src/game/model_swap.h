@@ -26,5 +26,11 @@ bool change_player_model(natives::Player player, std::uint32_t model);
 void tick();
 // A swap is waiting or just happened: don't teleport the player now.
 bool busy();
+// Caller no longer needs a deferred change (e.g. target already matches).
+// Does NOT cancel the post-swap render-safety quiet window.
+void cancel_pending();
+// A known local-player warp/detach just occurred, even if its distance was small.
+// Prevents a same-frame deferred swap before tick() could observe the move.
+void note_reposition();
 
 } // namespace ivc::model_swap

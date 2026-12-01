@@ -49,10 +49,10 @@ class Puppet {
 
   // Seats the puppet in `vehicle` (seat -1 = driver) if it isn't already there; while
   // seated, don't call drive(). Returns true once seated.
-  bool sit_in(natives::Vehicle vehicle, std::int8_t seat);
+  bool sit_in(natives::Vehicle vehicle, std::int8_t seat, bool committed = true);
   // Takes the puppet out of any vehicle, onto `at`.
   void leave_vehicle(const natives::Vector3& at);
-  bool in_vehicle() const { return vehicle_ != 0; }
+  bool in_vehicle() const { return vehicle_ != 0 || entry_vehicle_ != 0; }
 
   // --- combat (M5) ---
   // The puppet never really loses health: it sits on a large buffer that is refilled every
@@ -112,6 +112,9 @@ class Puppet {
   std::uint32_t snaps_ = 0;
   natives::Vehicle vehicle_ = 0;
   std::int8_t seat_ = -1;
+  natives::Vehicle entry_vehicle_ = 0;
+  std::int8_t entry_seat_ = -1;
+  std::uint32_t entry_since_ = 0, exit_since_ = 0;
   bool anim_hold_ = false, anim_hold_ignores_motion_ = false;
   std::uint32_t anim_move_since_ = 0; // while held: when the target started moving (0 = standing)
 
@@ -137,8 +140,10 @@ class Puppet {
   // Combat state.
   bool dead_ = false;
   std::uint32_t weapon_ = 0;
+  std::int32_t weapon_slot_ = 0;
   std::uint16_t last_shots_ = 0;
-  bool have_shots_ = false;
+  bool have_shots_ = false, driveby_task_ = false;
+  std::uint32_t driveby_since_ = 0;
   std::uint32_t last_aim_ms_ = 0;
 };
 

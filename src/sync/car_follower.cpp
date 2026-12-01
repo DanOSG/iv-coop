@@ -1,4 +1,5 @@
 #include "sync/car_follower.h"
+#include "sync/vehicle_follow_policy.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,10 +23,17 @@ void CarFollower::reset() {
   have_last_ = false;
   have_yaw_ = false;
   blocked_s_ = 0;
-  last_drive_ms_ = 0;
+  gain_=1.0f, steer_=0, last_target_yaw_=0;
+  last_vel_={}, last_request_={};
+  last_drive_ms_=0, have_time_=false;
+}
+void CarFollower::release(n::Vehicle car) {
+  if (steering_.release() && car && n::DoesVehicleExist(car)) n::SetVehicleSteerBias(car,0.0f);
+  reset();
 }
 
 void CarFollower::snap(n::Vehicle car, const CarPose& t) {
+  release(car); // old yaw derivative/steering must not survive the discontinuity
   n::SetCarCoordinatesNoOffset(car, {t.x, t.y, t.z});
   n::SetVehicleQuaternion(car, {t.qx, t.qy, t.qz, t.qw});
   n::SetCarForwardSpeed(car, t.speed);
@@ -35,11 +43,22 @@ void CarFollower::snap(n::Vehicle car, const CarPose& t) {
 }
 
 void CarFollower::drive(n::Vehicle car, const CarPose& t, std::uint32_t now_ms) {
-  const n::Vector3 cur = n::GetCarCoordinates(car);
-  error_m = std::hypot(t.x - cur.x, t.y - cur.y);
-  const float dt = last_drive_ms_ ? std::clamp((now_ms - last_drive_ms_) / 1000.0f, 0.004f, 0.05f) : 1.0f / 60;
-  last_drive_ms_ = now_ms;
-  drive_physics(car, t, dt);
+  auto q=FollowRotation{t.qx,t.qy,t.qz,t.qw};
+  if (!normalize_rotation(q) || !std::isfinite(t.x) || !std::isfinite(t.y) || !std::isfinite(t.z) ||
+      !std::isfinite(t.vx) || !std::isfinite(t.vy) || !std::isfinite(t.vz) || !std::isfinite(t.speed)) {
+    release(car); return;
+  }
+  const auto step=follow_step(now_ms-last_drive_ms_,!have_time_);
+  if (!step.advance) return; // same timestamp: no second impulse or fake yaw derivative
+  if (step.reset_history) release(car);
+  last_drive_ms_=now_ms, have_time_=true;
+  const n::Vector3 cur=n::GetCarCoordinates(car);
+  if (!std::isfinite(cur.x) || !std::isfinite(cur.y) || !std::isfinite(cur.z)) { release(car); return; }
+  error_m=std::hypot(t.x-cur.x,t.y-cur.y);
+  CarPose normalized=t;
+  normalized.qx=q[0],normalized.qy=q[1],normalized.qz=q[2],normalized.qw=q[3];
+  normalized.speed=forward_speed(normalized);
+  drive_physics(car,normalized,step.force_dt,step.clock_dt);
 }
 
 // Each frame we request the velocity change that brings the car onto the owner's track
@@ -47,7 +66,7 @@ void CarFollower::drive(n::Vehicle car, const CarPose& t, std::uint32_t now_ms) 
 // scaling. Which force type is an impulse isn't known statically, so the controller
 // measures how much velocity change it actually got per m/s requested (horizontal only,
 // gravity-free) and scales its requests by that.
-void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt) {
+void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt,float clock_dt) {
   constexpr float kPull = 2.0f;      // 1/s: position error -> corrective velocity
   constexpr float kMaxPull = 8.0f;   // m/s cap on the corrective part
   // Authority: a car-like 2 g. Enough to hold a fast circle, but weak enough that walls
@@ -55,14 +74,15 @@ void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt) {
   // through (it then snaps once it's kSnapDist behind).
   constexpr float kMaxAccel = 20.0f; // m/s^2
   constexpr float kSnapDz = 4.0f;
-  constexpr float kRotBlend = 0.15f; // fraction of the orientation error closed per frame
 
   const n::Vector3 cur = n::GetCarCoordinates(car);
+  if (!std::isfinite(cur.x) || !std::isfinite(cur.y) || !std::isfinite(cur.z)) { release(car); return; }
   if (error_m > kSnapDist || std::fabs(t.z - cur.z) > kSnapDz) {
     snap(car, t);
     return;
   }
   const n::Vector3 vel = n::GetCarSpeedVector(car);
+  if (!std::isfinite(vel.x) || !std::isfinite(vel.y) || !std::isfinite(vel.z)) { release(car); return; }
 
   // Learn the gain from last frame's request (horizontal, only when the request was big
   // enough to measure over noise from friction, collisions and the engine).
@@ -71,7 +91,7 @@ void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt) {
     const float req2 = rx * rx + ry * ry;
     if (req2 > 0.01f) { // requests are per-frame sized (<= 2 g * dt), so a low floor
       const float got = ((vel.x - last_vel_.x) * rx + (vel.y - last_vel_.y) * ry) / req2;
-      if (got > 0.001f && got < 3.0f) gain_ += (got - gain_) * 0.1f;
+      if (got > 0.001f && got < 3.0f) gain_ += (got - gain_) * frame_blend(0.1f,clock_dt);
     }
   }
 
@@ -82,15 +102,16 @@ void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt) {
     float dyaw = yaw - last_target_yaw_;
     if (dyaw > std::numbers::pi_v<float>) dyaw -= 2 * std::numbers::pi_v<float>;
     if (dyaw < -std::numbers::pi_v<float>) dyaw += 2 * std::numbers::pi_v<float>;
-    const float rate = dyaw / dt;
+    const float rate = dyaw / clock_dt;
     constexpr float kWheelbase = 2.7f, kMaxSteer = 0.6f; // m, rad
     const float speed = std::max(std::fabs(t.speed), 2.0f);
     const float target_steer = std::clamp(std::atan(kWheelbase * rate / speed) / kMaxSteer, -1.0f, 1.0f);
-    steer_ += (target_steer - steer_) * 0.2f; // yaw rate from 30 Hz snapshots is jumpy
+    steer_ += (target_steer - steer_) * frame_blend(0.2f,clock_dt); // yaw rate from 30 Hz snapshots is jumpy
   }
   have_yaw_ = true;
   last_target_yaw_ = yaw;
   n::SetVehicleSteerBias(car, steer_);
+  steering_.mark();
 
   // Horizontal only: gravity and suspension keep the car on the road; height mismatches
   // beyond kSnapDz are fixed by snapping.
@@ -111,9 +132,9 @@ void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt) {
   const float err = std::hypot(ex, ey);
   const float toward = err > 0.01f ? (vel.x * ex + vel.y * ey) / err : 0.0f;
   if (err > kBlockedErr && toward < 1.5f)
-    blocked_s_ += dt;
+    blocked_s_ += clock_dt;
   else
-    blocked_s_ = std::max(0.0f, blocked_s_ - 2 * dt);
+    blocked_s_ = std::max(0.0f, blocked_s_ - 2 * clock_dt);
   if (blocked_s_ > kBlockedAfter) {
     have_last_ = false;
     return; // no force, no rotation: let the contact hold
@@ -125,16 +146,11 @@ void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt) {
   last_request_ = want;
   have_last_ = true;
 
-  // Ease the orientation toward the owner's (short-arc nlerp of the current one).
-  // (Tried and dropped: re-asserting forward speed each frame to "sync" wheel spin; it
-  // overwrites vertical velocity and fights the suspension, so the car sinks.)
-  const n::Vector4 q = n::GetVehicleQuaternion(car);
-  const float dot = q.x * t.qx + q.y * t.qy + q.z * t.qz + q.w * t.qw;
-  const float s = dot < 0 ? -1.0f : 1.0f;
-  n::Vector4 o{q.x + (s * t.qx - q.x) * kRotBlend, q.y + (s * t.qy - q.y) * kRotBlend,
-               q.z + (s * t.qz - q.z) * kRotBlend, q.w + (s * t.qw - q.w) * kRotBlend};
-  const float len = std::sqrt(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w);
-  if (len > 1e-6f) n::SetVehicleQuaternion(car, {o.x / len, o.y / len, o.z / len, o.w / len});
+  // Short-arc SLERP with time-scaled damping, not a fraction per rendered frame.
+  // No per-frame forward-speed setter: it fights lateral/vertical suspension motion.
+  const auto q=n::GetVehicleQuaternion(car);
+  if (const auto out=follow_rotation({q.x,q.y,q.z,q.w},{t.qx,t.qy,t.qz,t.qw},clock_dt))
+    n::SetVehicleQuaternion(car,{(*out)[0],(*out)[1],(*out)[2],(*out)[3]});
 }
 
 } // namespace ivc::sync

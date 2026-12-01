@@ -27,6 +27,7 @@ enum class GameMsg : std::uint8_t {
   EntityOwner = 18,
   EntityState = 19,
   Damage = 20, // attacker -> all, reliable: the target's owner applies it (M5)
+  VehicleRegister = 80, // client -> host, reliable: adopt an existing local car, never spawn a second copy
 };
 
 // Damage dealt by the sender to a player or a networked entity, as detected on the
@@ -49,6 +50,13 @@ struct EntityState {
   float vx = 0, vy = 0, vz = 0;
   float qx = 0, qy = 0, qz = 0, qw = 1; // vehicles/objects: full orientation; peds: yaw only
   std::uint16_t health = 200;
+  std::uint32_t health_revision = 0;
+  std::uint32_t epoch = 1; // reject old-owner packets, including an earlier tenure of the same owner
+  float engine_health = 1000.0f;
+  std::uint8_t engine_state = 0; // 0 unavailable; 1 off; 2 running/starting
+  float engine_rpm = 0;
+  std::array<std::int32_t, 4> colour{};
+  std::uint8_t siren = 0;
 
   // Peds: what they're doing, so a joiner's copy does the same (walk/run, gun, shots at the same target,
   // crouch, ragdoll, fire, seat).
@@ -108,6 +116,17 @@ struct EntityCreate {
   float x = 0, y = 0, z = 0;
   float qx = 0, qy = 0, qz = 0, qw = 1;
   std::uint8_t sim_owner = 0;
+  std::uint32_t epoch = 1, registration_token = 0;
+  std::uint8_t origin = 255, retained = 0;
+  std::uint8_t script_owned = 0, police = 0;
+  float vx = 0, vy = 0, vz = 0;
+  std::uint16_t health = 200;
+  std::uint32_t health_revision = 0;
+  float engine_health = 1000.0f;
+  std::uint8_t engine_state = 0; // 0 unavailable; 1 off; 2 running/starting
+  float engine_rpm = 0;
+  std::array<std::int32_t, 4> colour{};
+  std::uint8_t siren = 0;
 };
 
 // --- encoding: [type][sender (stamped by the session)][payload] ---
@@ -115,7 +134,9 @@ struct EntityCreate {
 inline std::vector<std::uint8_t> encode_create(const EntityCreate& c) {
   net::Writer w;
   w.put(GameMsg::EntityCreate).put(std::uint8_t{0}).put(c.id).put(c.type).put(c.model).put(c.x).put(c.y).put(c.z)
-      .put(c.qx).put(c.qy).put(c.qz).put(c.qw).put(c.sim_owner);
+      .put(c.qx).put(c.qy).put(c.qz).put(c.qw).put(c.sim_owner).put(c.epoch).put(c.registration_token)
+      .put(c.origin).put(c.retained).put(c.health).put(c.engine_health).put(c.colour).put(c.siren).put(c.vx).put(c.vy).put(c.vz)
+      .put(c.script_owned).put(c.police).put(c.health_revision).put(c.engine_state).put(c.engine_rpm);
   return std::move(w.data());
 }
 
@@ -125,9 +146,9 @@ inline std::vector<std::uint8_t> encode_delete(std::uint32_t id) {
   return std::move(w.data());
 }
 
-inline std::vector<std::uint8_t> encode_owner(std::uint32_t id, std::uint8_t sim_owner) {
+inline std::vector<std::uint8_t> encode_owner(std::uint32_t id, std::uint8_t sim_owner, std::uint32_t epoch) {
   net::Writer w;
-  w.put(GameMsg::EntityOwner).put(std::uint8_t{0}).put(id).put(sim_owner);
+  w.put(GameMsg::EntityOwner).put(std::uint8_t{0}).put(id).put(sim_owner).put(epoch);
   return std::move(w.data());
 }
 
@@ -135,7 +156,8 @@ inline std::vector<std::uint8_t> encode_entity_state(const EntityState& s) {
   net::Writer w;
   w.put(GameMsg::EntityState).put(std::uint8_t{0}).put(s.id).put(s.seq).put(s.time_ms).put(s.x).put(s.y).put(s.z)
       .put(s.vx).put(s.vy).put(s.vz).put(s.qx).put(s.qy).put(s.qz).put(s.qw).put(s.health).put(s.weapon).put(s.shots)
-      .put(s.flags).put(s.ax).put(s.ay).put(s.az).put(s.target).put(s.vehicle).put(s.seat);
+      .put(s.flags).put(s.ax).put(s.ay).put(s.az).put(s.target).put(s.vehicle).put(s.seat)
+      .put(s.epoch).put(s.engine_health).put(s.colour).put(s.siren).put(s.health_revision).put(s.engine_state).put(s.engine_rpm);
   return std::move(w.data());
 }
 
@@ -152,6 +174,7 @@ struct EntityMsg {
   EntityCreate create;    // EntityCreate
   std::uint32_t id = 0;   // EntityDelete / EntityOwner
   std::uint8_t owner = 0; // EntityOwner
+  std::uint32_t epoch = 0;
   EntityState state;      // EntityState
   Damage damage;          // Damage
 };
@@ -164,21 +187,37 @@ inline std::optional<EntityMsg> decode_entity_msg(std::span<const std::uint8_t> 
     case GameMsg::EntityCreate: {
       auto& c = m.create;
       r.get(c.id), r.get(c.type), r.get(c.model), r.get(c.x), r.get(c.y), r.get(c.z);
-      r.get(c.qx), r.get(c.qy), r.get(c.qz), r.get(c.qw), r.get(c.sim_owner);
+      r.get(c.qx), r.get(c.qy), r.get(c.qz), r.get(c.qw), r.get(c.sim_owner), r.get(c.epoch), r.get(c.registration_token);
+      r.get(c.origin), r.get(c.retained), r.get(c.health), r.get(c.engine_health), r.get(c.colour), r.get(c.siren);
+      r.get(c.vx), r.get(c.vy), r.get(c.vz), r.get(c.script_owned), r.get(c.police), r.get(c.health_revision), r.get(c.engine_state), r.get(c.engine_rpm);
+      if (c.type < EntityType::Ped || c.type > EntityType::Object || c.sim_owner >= net::kMaxPlayers || !c.id || !c.epoch ||
+          (c.origin != 255 && c.origin >= net::kMaxPlayers) || c.retained > 1 || c.script_owned > 1 || c.police > 1 ||
+          !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z) || !std::isfinite(c.engine_health) ||
+          c.engine_state > 2 || !std::isfinite(c.engine_rpm) || c.engine_rpm < 0 || c.engine_rpm > 2 ||
+          !std::isfinite(c.vx) || !std::isfinite(c.vy) || !std::isfinite(c.vz) ||
+          !std::isfinite(c.qx) || !std::isfinite(c.qy) || !std::isfinite(c.qz) || !std::isfinite(c.qw)) return std::nullopt;
       break;
     }
     case GameMsg::EntityDelete:
       r.get(m.id);
       break;
     case GameMsg::EntityOwner:
-      r.get(m.id), r.get(m.owner);
+      r.get(m.id), r.get(m.owner), r.get(m.epoch);
+      if (!m.id || !m.epoch || m.owner >= net::kMaxPlayers) return std::nullopt;
       break;
     case GameMsg::EntityState: {
       auto& s = m.state;
       r.get(s.id), r.get(s.seq), r.get(s.time_ms), r.get(s.x), r.get(s.y), r.get(s.z), r.get(s.vx), r.get(s.vy);
       r.get(s.vz), r.get(s.qx), r.get(s.qy), r.get(s.qz), r.get(s.qw), r.get(s.health);
       r.get(s.weapon), r.get(s.shots), r.get(s.flags), r.get(s.ax), r.get(s.ay), r.get(s.az), r.get(s.target);
-      r.get(s.vehicle), r.get(s.seat);
+      r.get(s.vehicle), r.get(s.seat), r.get(s.epoch), r.get(s.engine_health), r.get(s.colour), r.get(s.siren), r.get(s.health_revision), r.get(s.engine_state), r.get(s.engine_rpm);
+      if (!s.id || !s.epoch || s.seat < -1 || s.seat >= 8 || (s.target != 255 && s.target >= net::kMaxPlayers) ||
+          !std::isfinite(s.ax) || !std::isfinite(s.ay) || !std::isfinite(s.az) ||
+          !std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.z) ||
+          !std::isfinite(s.vx) || !std::isfinite(s.vy) || !std::isfinite(s.vz) ||
+          !std::isfinite(s.qx) || !std::isfinite(s.qy) || !std::isfinite(s.qz) || !std::isfinite(s.qw) ||
+          !std::isfinite(s.engine_health) || s.engine_state > 2 || !std::isfinite(s.engine_rpm) ||
+          s.engine_rpm < 0 || s.engine_rpm > 2) return std::nullopt;
       break;
     }
     case GameMsg::Damage:
@@ -187,7 +226,7 @@ inline std::optional<EntityMsg> decode_entity_msg(std::span<const std::uint8_t> 
     default:
       return std::nullopt;
   }
-  if (!r.ok()) return std::nullopt;
+  if (!r.ok() || r.remaining()) return std::nullopt;
   return m;
 }
 

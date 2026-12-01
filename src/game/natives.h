@@ -257,9 +257,18 @@ inline void WarpCharIntoCarAsPassenger(Ped ped, Vehicle v, std::uint32_t seat) {
 inline void WarpCharFromCarToCoord(Ped ped, Vector3 p) { invoke(0x6A77506A, ped, p.x, p.y, p.z); }
 inline bool IsCharInCar(Ped ped, Vehicle v) { return invoke<bool>(0x7D037B40, ped, v); }
 inline Ped GetDriverOfCar(Vehicle v) { Ped p = 0; invoke(0x22457083, v, &p); return p; }
-inline Ped GetCharInCarPassengerSeat(Vehicle v, std::uint32_t seat) { Ped p = 0; invoke(0x5E756B51, v, seat, &p); return p; }
 inline bool IsCarPassengerSeatFree(Vehicle v, std::uint32_t seat) { return invoke<bool>(0x1BDA0DA5, v, seat); }
 inline std::uint32_t GetMaximumNumberOfPassengers(Vehicle v) { std::uint32_t n = 0; invoke(0x554014F1, v, &n); return n; }
+inline Ped GetCharInCarPassengerSeat(Vehicle v, std::uint32_t seat) {
+  // CE 1.2.0.59: raw getter 0xBCAB20 converts a NULL occupant through
+  // pool::GetRef without checking it. The resulting bogus handle can even
+  // pass DOES_CHAR_EXIST, then crash IS_CHAR_DEAD. Never query an empty seat.
+  if (!v || !DoesVehicleExist(v) || seat >= GetMaximumNumberOfPassengers(v) ||
+      IsCarPassengerSeatFree(v, seat)) return 0;
+  Ped p = 0;
+  invoke(0x5E756B51, v, seat, &p);
+  return p;
+}
 inline void GetCarColours(Vehicle v, std::int32_t& c1, std::int32_t& c2) { invoke(0x6CAC3D62, v, &c1, &c2); }
 inline void ChangeCarColour(Vehicle v, std::int32_t c1, std::int32_t c2) { invoke(0x06441EAF, v, c1, c2); }
 inline void GetExtraCarColours(Vehicle v, std::int32_t& c1, std::int32_t& c2) { invoke(0x25B87BCA, v, &c1, &c2); }

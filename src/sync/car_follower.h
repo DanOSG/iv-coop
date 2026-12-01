@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "game/natives.h"
+#include "sync/vehicle_follow_policy.h"
 
 namespace ivc::sync {
 
@@ -29,7 +30,8 @@ class CarFollower {
   // Game thread, script context. Once per frame while following.
   void drive(natives::Vehicle car, const CarPose& t, std::uint32_t now_ms);
   void snap(natives::Vehicle car, const CarPose& t);
-  void reset(); // new car or a pause in following
+  void reset(); // reset measurements (does not write natives)
+  void release(natives::Vehicle car); // remove our last steering override ONCE, then reset
 
   // Diagnostics (overlay).
   float gain() const { return gain_; }
@@ -37,13 +39,15 @@ class CarFollower {
   float steer() const { return steer_; }
 
  private:
-  void drive_physics(natives::Vehicle car, const CarPose& t, float dt);
+  void drive_physics(natives::Vehicle car, const CarPose& t, float dt,float clock_dt);
 
   natives::Vector3 last_vel_{};
   natives::Vector3 last_request_{}; // velocity change we asked for last frame (world, m/s)
   bool have_last_ = false;
   float gain_ = 1.0f;
   std::uint32_t last_drive_ms_ = 0;
+  bool have_time_ = false;
+  SteeringLease steering_;
   float blocked_s_ = 0; // time spent pushing without making progress
   float steer_ = 0;
   bool have_yaw_ = false;

@@ -115,6 +115,15 @@ void load(const std::filesystem::path& ini) {
   g_own.scenes_watch = get(L"ScenesWatch", d.scenes_watch) != 0;
   g_own.ambient_sync = get(L"AmbientSync", d.ambient_sync) != 0;
   g_own.invasions = get(L"Invasions", d.invasions) != 0;
+  // One-time migration: existing installations have AmbientSync=0 from 0.9.1.
+  // Enable the requested shared world without replacing the user's INI, character
+  // settings or other session choices. Later phone/INI changes remain respected.
+  if (GetPrivateProfileIntW(L"DPatch", L"AppliedVersion", 0, g_ini.c_str()) < 2) {
+    g_own.ambient_sync = true;
+    g_own.world_sync = true;
+    WritePrivateProfileStringW(L"DPatch", L"AppliedVersion", L"2", g_ini.c_str());
+    log::info("DPatch 2: enabled shared traffic/NPCs and weather (one-time INI migration)");
+  }
   save(); // writes defaults so the section is there to edit
 }
 

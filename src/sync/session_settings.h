@@ -29,7 +29,7 @@ struct Settings {
   bool partner_blips = true;
   bool scenes_watch = true;   // host's scripted-camera scenes: joiners see the host's camera (off: their own); they always keep control
   bool invasions = false;     // other groups may invade while the host is on a mission or has 3+ stars (M11)
-  bool ambient_sync = false;  // city peds and traffic near several players are shared (off until proven in play)
+  bool ambient_sync = true;   // DPatch 2: bounded host-authoritative shared population
   bool operator==(const Settings&) const = default;
 };
 

@@ -1,12 +1,12 @@
 #pragma once
-// Ambient world sync (M5b, first slice): city pedestrians and traffic that are near two or more players
-// become networked entities, so partners standing together see the same people and cars.
-//
-// Host: scans for ambient peds and cars within kRegisterM of the host and of a partner, registers them
-// (ambient ids, slower stream), and releases them once fewer than two players are near. A car's driver is
-// registered with it and follows its owner. Joiner: while the host is close, thins its own local
-// population in the overlap zone (density multipliers + deleting off-screen duplicates) so the
-// networked copies do not double up. Gated by the "Ambient sync" session setting.
+// DPatch 2 shared population: host-authoritative NPCs, moving and parked cars,
+// including NPC passengers, in the overlap of 70m zones around host and partner.
+// Clients suppress independent generation while close and safely remove ordinary
+// duplicates in the overlap. Mission/player/entering cars are protected.
+// A player-used car and its NPC occupants are promoted in-place to the persistent
+// entity registry, never despawned merely because the shared population zone moves.
+// Bounded to 32 cars / 64 NPCs; not whole-map or deterministic physics replication.
+// Gated by the host's Ambient sync setting (enabled on first DPatch 2 migration).
 
 #include <cstdint>
 #include <vector>

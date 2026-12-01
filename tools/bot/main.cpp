@@ -479,6 +479,8 @@ int main(int argc, char** argv) {
         auto& e = entities[m->create.id];
         e.type = m->create.type;
         e.owner = m->create.sim_owner;
+        if (e.last.epoch != m->create.epoch) e.seq = 0;
+        e.last.epoch = m->create.epoch;
         e.last.id = m->create.id, e.last.x = m->create.x, e.last.y = m->create.y, e.last.z = m->create.z;
         e.last.qx = m->create.qx, e.last.qy = m->create.qy, e.last.qz = m->create.qz, e.last.qw = m->create.qw;
         std::printf("[%s] entity %u created (owner #%u)\n", a.name.c_str(), m->create.id, e.owner);
@@ -488,7 +490,10 @@ int main(int argc, char** argv) {
       } else if (m->type == sync::GameMsg::EntityOwner) {
         if (auto it = entities.find(m->id); it != entities.end()) {
           auto& e = it->second;
+          if (m->epoch <= e.last.epoch) continue;
           e.owner = m->owner;
+          e.last.epoch = m->epoch;
+          e.seq = 0;
           if (e.owner == my_id) {
             e.cx = e.last.x, e.cy = e.last.y, e.cz = e.last.z, e.angle = 0;
             std::printf("[%s] entity %u: now simulated by us\n", a.name.c_str(), m->id);
@@ -512,7 +517,8 @@ int main(int argc, char** argv) {
           }
         }
       } else if (m->type == sync::GameMsg::EntityState) {
-        if (auto it = entities.find(m->state.id); it != entities.end() && gm.from == it->second.owner) {
+        if (auto it = entities.find(m->state.id); it != entities.end() && gm.from == it->second.owner &&
+            m->state.epoch == it->second.last.epoch) {
           it->second.last = m->state;
           ++entity_states_received;
         }
@@ -556,8 +562,9 @@ int main(int argc, char** argv) {
         std::printf("[%s] test: created entity 999\n", a.name.c_str());
         stage = 1;
       } else if (stage == 1 && elapsed > 5000) {
-        session.send_game(sync::encode_owner(999, 1), true);
+        session.send_game(sync::encode_owner(999, 1, 2), true);
         entities[999].owner = 1;
+        entities[999].last.epoch = 2;
         std::printf("[%s] test: entity 999 -> #1\n", a.name.c_str());
         stage = 2;
       }

@@ -17,11 +17,19 @@ namespace ivc::player_slots {
 constexpr std::uint32_t kProtagonistModel = 0x6F0783F5; // joaat("player")
 
 // Game thread, script context. A player ped wearing `model` (loaded; CHANGE_PLAYER_MODEL) at `at`, ready
-// to be driven with tasks (no input, ignored by police and peds), or 0 on failure / all slots in use.
+// to be driven with tasks (no input, ignored by police and peds), with a valid private ped group
+// for the engine's vehicle-entry queries, or 0 on failure / all slots in use.
 natives::Ped acquire(const natives::Vector3& at, float heading, std::uint32_t model = kProtagonistModel);
 // Parks a ped returned by acquire. Anything else is ignored.
 void release(natives::Ped ped);
 bool owns(natives::Ped ped);
+// Read-only snapshot of the native police-ignore bit (CE BB5120), including the local player.
+bool police_ignored(natives::Ped ped, bool& ignored);
+// Host-only shared police: make an active remote slot visible to police/NPCs.
+// Restores the slot's original ignored state when disabled/parked.
+void police_interest(natives::Ped ped, std::uint8_t wanted, bool enabled);
+// A native crime committed by this slot above the last level we assigned.
+bool police_wanted_increase(natives::Ped ped, std::uint8_t& level);
 // The engine's can-be-damaged check (0xCA3360) refuses all damage to a player ped whose CPlayerInfo lacks
 // flag 0x10 at +0x70+0x3D0; the local player has it, our slots are created without it. Setting it lets the
 // engine damage a partner's copy natively - melee (contact, blocks, reactions, sounds), bullets, cars,

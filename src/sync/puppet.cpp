@@ -1,4 +1,6 @@
 #include "sync/puppet.h"
+#include "game/weapon_probe.h"
+#include "sync/shot_policy.h"
 
 #include <windows.h>
 
@@ -41,16 +43,19 @@ n::MoveState faster(n::MoveState m) {
 
 void Puppet::adopt(n::Ped ped) {
   ped_ = ped, adopted_ = true, animated_ = true, is_player_ped_ = false;
-  dead_ = false, weapon_ = 0, have_shots_ = false, vehicle_ = 0, seat_ = -1;
+  dead_ = false, weapon_ = 0, have_shots_ = false, vehicle_ = entry_vehicle_ = 0, seat_ = -1;
+  entry_since_ = exit_since_ = 0;
   action_ = Action::None, mirroring_ragdoll_ = false;
   n::SetBlockingOfNonTemporaryEvents(ped_, true);
   n::SetCharKeepTask(ped_, true);
   n::SetPedDontDoEvasiveDives(ped_, true);
-  n::SetDontActivateRagdollFromPlayerImpact(ped_, true);
+  // NPC copies must receive local impacts: collect_hits forwards their damage
+  // to the authority. Player-copy knockdown suppression must NOT apply here.
+  n::SetDontActivateRagdollFromPlayerImpact(ped_, false);
   n::SetCharWillMoveWhenInjured(ped_, true);
-  n::invoke(kUnlockRagdoll, ped_, false);
-  n::invoke(kAllowReactionAnims, ped_, false);
-  ragdoll_locked_ = true;
+  n::invoke(kUnlockRagdoll, ped_, true);
+  n::invoke(kAllowReactionAnims, ped_, true);
+  ragdoll_locked_ = false;
   phase_ = "adopted";
 }
 
@@ -88,6 +93,7 @@ bool Puppet::ensure(const n::Vector3& at) {
     }
   }
   n::SetBlockingOfNonTemporaryEvents(ped_, true);
+  n::invoke(0x2E5C36C0 /* SET_CHAR_CANT_BE_DRAGGED_OUT */, ped_, true);
   // Not invincible (hits must register so we can report them), but on a big health buffer
   // that is refilled every frame, so a local hit can never kill it: only its owner decides.
   // A player ped takes no damage from us (team_fire detects our hits), so it carries the partner's real
@@ -157,7 +163,7 @@ void Puppet::mirror_body(bool ragdoll, bool on_fire, std::uint32_t now_ms) {
     }
   } else if (mirroring_ragdoll_ || (!ragdoll_locked_ && !is_player_ped_)) {
     if (!is_ragdoll) {
-      if (!is_player_ped_) n::invoke(kUnlockRagdoll, ped_, false), ragdoll_locked_ = true;
+      if (!is_player_ped_ && !adopted_) n::invoke(kUnlockRagdoll, ped_, false), ragdoll_locked_ = true;
       mirroring_ragdoll_ = false;
     }
   }
@@ -200,11 +206,20 @@ void Puppet::unlock_ragdoll() {
 
 void Puppet::drive(const PlayerState& t, std::uint32_t now_ms) {
   if (!ped_) return;
+  if (exit_since_ && n::IsCharInAnyCar(ped_)) { phase_ = "leaving vehicle"; return; }
+  if (exit_since_) vehicle_ = entry_vehicle_ = 0, entry_since_ = exit_since_ = 0;
   if (settle_until_ms_ && static_cast<std::int32_t>(GetTickCount() - settle_until_ms_) < 0) {
     phase_ = "settling slot";
     return;
   }
-  settle_until_ms_ = 0;
+  if (settle_until_ms_) {
+    // Recycled slots were parked hidden/frozen. Thaw only after the factory's
+    // settling window; moving them in the acquisition frame is unsafe.
+    n::FreezeCharPosition(ped_, false);
+    n::SetCharCollision(ped_, true);
+    n::SetCharVisible(ped_, true);
+    settle_until_ms_ = 0;
+  }
   if (mirroring_ragdoll_ || (!ragdoll_locked_ && n::invoke<bool>(kIsPedRagdoll, ped_))) {
     phase_ = "ragdoll";
     return; // tasks would fight the ragdoll; it gets up when the owner does
@@ -305,9 +320,58 @@ void Puppet::drive_animated(const PlayerState& t, std::uint32_t now_ms) {
   phase_ = ms == n::MoveState::Walk ? "walking" : ms == n::MoveState::Run ? "running" : "sprinting";
 }
 
-bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat) {
-  if (!ped_ || !vehicle) return false;
-  if (vehicle_ == vehicle && seat_ == seat && n::IsCharInCar(ped_, vehicle)) return true;
+bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat, bool committed) {
+  if (!ped_ || !vehicle || !n::DoesVehicleExist(vehicle) || seat < -1 || seat >= 8) return false;
+  if (settle_until_ms_ && static_cast<std::int32_t>(GetTickCount() - settle_until_ms_) < 0) return false;
+  if (settle_until_ms_) {
+    n::FreezeCharPosition(ped_, false);
+    n::SetCharCollision(ped_, true);
+    n::SetCharVisible(ped_, true);
+    settle_until_ms_ = 0;
+  }
+  if (seat >= 0 && static_cast<std::uint32_t>(seat) >= n::GetMaximumNumberOfPassengers(vehicle)) return false;
+  const n::Ped occupant = seat == n::kDriverSeat ? n::GetDriverOfCar(vehicle)
+      : n::GetCharInCarPassengerSeat(vehicle, static_cast<std::uint32_t>(seat));
+  if (occupant == ped_) {
+    vehicle_ = vehicle, seat_ = seat;
+    entry_vehicle_ = 0, entry_since_ = exit_since_ = 0;
+    phase_ = seat == n::kDriverSeat ? "driving" : "passenger";
+    return true; // verify the actual seat, not just a cached car handle
+  }
+  if (occupant) {
+    phase_ = "seat occupied";
+    return false; // never warp a network copy over the real local driver/passenger
+  }
+  const auto local = n::GetPlayerChar(n::GetPlayerId());
+  if (adopted_ && local && n::DoesCharExist(local) && n::invoke<bool>(0x5C8C2E39 /* IS_CHAR_GETTING_IN_TO_A_CAR */, local)) {
+    n::Vehicle entering = 0;
+    n::invoke(0x1B067237 /* GET_CAR_CHAR_IS_USING */, local, &entering);
+    if (!entering) n::invoke(0x20430265 /* GET_VEHICLE_PLAYER_WOULD_ENTER */, n::GetPlayerId(), &entering);
+    if (entering == vehicle) {
+      phase_ = "local entry in progress";
+      return false; // an ejected NPC must not warp back while the native carjack is finishing
+    }
+  }
+  const auto now = GetTickCount();
+  if (animated_ && !adopted_) {
+    const auto at = n::GetCharCoordinates(ped_), to = n::GetCarCoordinates(vehicle);
+    const float d = std::hypot(at.x - to.x, at.y - to.y, at.z - to.z);
+    if (entry_vehicle_ != vehicle || entry_seat_ != seat) {
+      entry_vehicle_ = vehicle, entry_seat_ = seat, entry_since_ = now, exit_since_ = 0;
+      n::ClearCharTasks(ped_);
+      if (seat < 0 && n::IsCharInCar(ped_, vehicle))
+        n::invoke(0x011D360D /* TASK_SHUFFLE_TO_NEXT_CAR_SEAT */, ped_, vehicle);
+      else if (seat < 0) n::invoke(0x5BF03315 /* TASK_ENTER_CAR_AS_DRIVER */, ped_, vehicle, 6000u);
+      else n::invoke(0x0A2C70AF /* TASK_ENTER_CAR_AS_PASSENGER */, ped_, vehicle, 6000u, static_cast<std::uint32_t>(seat));
+      action_ = Action::None;
+    }
+    // Reservation starts the same animation before commit arrives. Moving cars
+    // and late joiners need a bounded correction, never an indefinite walk behind.
+    if (!committed || (d < 12.0f && now - entry_since_ < (n::GetCarSpeed(vehicle) > 2.0f ? 1500u : 6000u))) {
+      phase_ = seat < 0 ? "entering driver seat" : "entering passenger seat";
+      return false;
+    }
+  }
   if (!animated_) {
     // Frozen puppets can't be seated; thaw first.
     n::FreezeCharPosition(ped_, false);
@@ -318,8 +382,10 @@ bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat) {
     n::WarpCharIntoCar(ped_, vehicle);
   else
     n::WarpCharIntoCarAsPassenger(ped_, vehicle, static_cast<std::uint32_t>(seat));
-  const bool ok = n::IsCharInCar(ped_, vehicle);
+  const bool ok = n::IsCharInCar(ped_, vehicle) && (seat < 0 ? n::GetDriverOfCar(vehicle)
+      : n::GetCharInCarPassengerSeat(vehicle, static_cast<std::uint32_t>(seat))) == ped_;
   if (ok) {
+    entry_vehicle_ = 0, entry_since_ = exit_since_ = 0;
     vehicle_ = vehicle, seat_ = seat;
     action_ = Action::None;
     phase_ = seat == n::kDriverSeat ? "driving" : "passenger";
@@ -330,9 +396,23 @@ bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat) {
 }
 
 void Puppet::leave_vehicle(const n::Vector3& at) {
-  if (!ped_ || !vehicle_) return;
-  n::WarpCharFromCarToCoord(ped_, at);
-  vehicle_ = 0, seat_ = -1;
+  if (!ped_ || (!vehicle_ && !entry_vehicle_)) return;
+  if (!n::IsCharInAnyCar(ped_)) {
+    if (entry_vehicle_) n::ClearCharTasks(ped_);
+    vehicle_ = entry_vehicle_ = 0, entry_since_ = exit_since_ = 0;
+    action_ = Action::None;
+    return;
+  }
+  if (animated_ && !adopted_) {
+    const auto now = GetTickCount();
+    if (!exit_since_) {
+      exit_since_ = now;
+      n::invoke(0x6B85214E /* TASK_LEAVE_CAR */, ped_, n::StoreCarCharIsInNoSave(ped_));
+    }
+    if (now - exit_since_ < 5000) { phase_ = "leaving vehicle"; return; }
+  }
+  n::WarpCharFromCarToCoord(ped_, at); // stuck door / NPC pose correction only
+  vehicle_ = entry_vehicle_ = 0, entry_since_ = exit_since_ = 0, seat_ = -1;
   action_ = Action::None;
   if (!animated_) {
     n::SetCharCollision(ped_, false);
@@ -391,6 +471,8 @@ void Puppet::apply_combat(const PlayerState& s, std::uint32_t now_ms) {
   // Death: follow the owner's state. Dying here is cosmetic (ragdoll); when they're alive
   // again (respawned at a hospital) the dead puppet is replaced by a fresh one.
   if (s.flags & PlayerState::kDead) {
+    weapon_probe::discard_replica_shots(ped_);
+    driveby_task_=false; // never clear a corpse's death/ragdoll task
     if (!dead_) {
       unlock_ragdoll(); // a death falls like one
       n::SetCharHealth(ped_, 0);
@@ -408,7 +490,9 @@ void Puppet::apply_combat(const PlayerState& s, std::uint32_t now_ms) {
   if (s.weapon != weapon_) {
     if (s.weapon) n::GiveWeaponToChar(ped_, s.weapon, 9999);
     n::SetCurrentCharWeapon(ped_, s.weapon);
-    weapon_ = s.weapon;
+    weapon_probe::discard_replica_shots(ped_);
+    weapon_ = s.weapon, weapon_slot_ = 0;
+    if (weapon_) n::invoke(0x5E4F6DE3 /* GET_WEAPONTYPE_SLOT */,static_cast<std::int32_t>(weapon_),&weapon_slot_);
   }
 
   // Our copy knocked over locally (e.g. hit by a car here): no shooting or aiming visuals
@@ -419,14 +503,60 @@ void Puppet::apply_combat(const PlayerState& s, std::uint32_t now_ms) {
   // Shots: fire the difference of their cumulative counter (wraps at 16 bits), so lost
   // packets never lose shots. Cap per frame so a long stall doesn't empty a magazine.
   const n::Vector3 aim{s.ax, s.ay, s.az};
-  if (have_shots_ && weapon_ && !down) {
-    const std::uint16_t diff = static_cast<std::uint16_t>(s.shots - last_shots_);
-    if (diff > 0 && diff < 200) {
-      for (std::uint16_t i = 0; i < std::min<std::uint16_t>(diff, 5); ++i) n::FirePedWeapon(ped_, aim);
-      n::SetCharAmmo(ped_, weapon_, 9999);
+  const auto observed=observe_shots(s.shots,last_shots_,have_shots_);
+  const std::uint16_t rounds = weapon_ && !down ? observed : 0;
+  const bool seated = n::IsCharInAnyCar(ped_);
+  const bool filtered = seated && weapon_ && weapon_probe::queue_replica(ped_,aim,rounds);
+  const bool gun_pose = filtered && !adopted_ && weapon_slot_>=2 && weapon_slot_<=5 && seat_>=0 &&
+      vehicle_ && n::DoesVehicleExist(vehicle_) && n::IsCharInCar(ped_,vehicle_) && n::GetDriverOfCar(vehicle_)!=ped_;
+  // C5E430 has a vehicle-bound fallback (B796A0); it is NOT proven pose-only.
+  // Don't install that tree on a replica DRIVER competing with CarFollower.
+  // Driver shots keep the explicit budgeted path; exact driver pose isn't claimed.
+  // NPC snapshots only pulse kShooting, not a held drive-by state. Keep their
+  // existing explicit-shot path; don't start/abort a gun animation every frame.
+  if (!seated) {
+    weapon_probe::clear_replica(ped_);
+    driveby_task_=false;
+  }
+  if (gun_pose) {
+    // Native task supplies vehicle gun IK/animation. BOTH its callbacks and
+    // explicit source shots share the same central budget; no double emission.
+    const bool pose_wanted = !down && ((s.flags & (PlayerState::kDriveby | PlayerState::kAiming)) || rounds);
+    if (!pose_wanted && driveby_task_) {
+      if (!down) n::ClearCharTasks(ped_); // non-immediate: native preserves its in-car idle task
+      weapon_probe::discard_replica_shots(ped_);
+      driveby_task_=false, action_=Action::None;
+    }
+    const float moved=std::hypot(aim.x-last_aim_.x,aim.y-last_aim_.y,aim.z-last_aim_.z);
+    // TASK_DRIVE_BY ignores coordinate refresh while a matching simple gun
+    // task exists (BBDD60). Explicitly replace OUR task, at most once per 600ms.
+    if (pose_wanted && (!driveby_task_ || (moved>5.0f && now_ms-driveby_since_>=600))) {
+      if (driveby_task_) n::ClearCharTasks(ped_);
+      n::invoke(0x2C9E0483 /* SET_CHAR_WILL_DO_DRIVEBYS */,ped_,true);
+      n::invoke(0x6E7C6687 /* SET_PED_ALLOW_MISSION_ONLY_DRIVEBY_USE */,ped_,true);
+      n::invoke(0x3FB22EE2 /* TASK_DRIVE_BY */,ped_,n::Ped{0},std::uint32_t{0},
+          aim.x,aim.y,aim.z,500.0f,8,true,250);
+      // 8/true/250 are the documented IV call shape, NOT a GTA V duration.
+      driveby_task_=true, driveby_since_=now_ms, last_aim_=aim;
+      phase_="drive-by";
+    }
+    if (rounds) {
+      n::SetCharAmmo(ped_,weapon_,9999);
+      // Extra-player slots deliberately have an idle pad: do not rely on an
+      // autonomous gun task to pull the trigger. The filter spends each source
+      // token once, so a later animation callback cannot emit the same shot.
+      for (std::uint16_t i=0;i<rounds;++i) n::FirePedWeapon(ped_,aim);
+    }
+  } else {
+    if (driveby_task_) {
+      if (!down) n::ClearCharTasks(ped_);
+      driveby_task_=false, action_=Action::None;
+    }
+    if (rounds) {
+      n::SetCharAmmo(ped_,weapon_,9999);
+      for (std::uint16_t i=0;i<rounds;++i) n::FirePedWeapon(ped_,aim);
     }
   }
-  last_shots_ = s.shots, have_shots_ = true;
 
   // Aiming while standing (on foot): keep the aim task fresh while their gun is up. While
   // moving, drive() already uses the move-while-aiming task.
@@ -487,6 +617,10 @@ void Puppet::show_health(std::uint32_t health) {
 }
 
 void Puppet::despawn() {
+  if (ped_ && driveby_task_ && n::DoesCharExist(ped_) && !n::IsCharDead(ped_) && !n::IsPedRagdoll(ped_)) n::ClearCharTasks(ped_);
+  weapon_probe::clear_replica(ped_);
+  driveby_task_ = false, driveby_since_ = 0;
+  entry_vehicle_ = 0, entry_since_ = exit_since_ = 0;
   if (adopted_) { // not ours to delete
     ped_ = 0, vehicle_ = 0, action_ = Action::None, dead_ = false;
     return;

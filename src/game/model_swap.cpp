@@ -1,4 +1,5 @@
 #include "game/model_swap.h"
+#include "game/model_swap_policy.h"
 
 #include <windows.h>
 
@@ -12,14 +13,25 @@ namespace ivc::model_swap {
 namespace {
 namespace n = natives;
 
-constexpr DWORD kQuietMs = 400; // the player must not have jumped for this long before a swap, nor be moved after one
+constexpr DWORD kQuietMs = kRenderQuietMs; // the player must not have jumped for this long before a swap, nor be moved after one
 constexpr float kJumpM = 1.5f;  // moved this far in one frame: teleported
 
 std::uint32_t g_pending = 0; // a swap to this model is waiting for the player to settle
 DWORD g_swapped_at = 0;
 DWORD g_jumped_at = 0;
 n::Vector3 g_last_pos{};
+n::Vehicle g_last_car=0;
 bool g_have_pos = false;
+void observe_position(n::Ped ped) {
+  const auto p=n::GetCharCoordinates(ped);
+  const auto car=n::IsCharInAnyCar(ped) ? n::StoreCarCharIsInNoSave(ped) : n::Vehicle{0};
+  // Attachment changes can move less than 1.5m, but still must settle before a
+  // deferred skin swap (notably getting out after the stand-in handed back a car).
+  if (g_have_pos && (car!=g_last_car ||
+      std::fabs(p.x-g_last_pos.x)+std::fabs(p.y-g_last_pos.y)+std::fabs(p.z-g_last_pos.z)>kJumpM))
+    g_jumped_at=GetTickCount();
+  g_last_pos=p, g_last_car=car, g_have_pos=true;
+}
 
 // The ped's add-to-draw-list (thiscall, CPed*, 4 args, returns 0): with draw state CPed+0x314 == 0 it builds the ped's
 // command (0xC645A0, which copies the render data at CPed+0x310 unless 0xC66160 says to use its other, 0x3B0-byte
@@ -93,8 +105,10 @@ void install() {
 bool change_player_model(n::Player player, std::uint32_t model) {
   const n::Ped ped = n::GetPlayerChar(player);
   if (!ped || !n::DoesCharExist(ped)) return false;
+  observe_position(ped); // a previous callback may have teleported in THIS frame
   g_pending = model;
-  if (GetTickCount() - g_jumped_at < kQuietMs) return false; // let a teleport settle first
+  const auto now=GetTickCount();
+  if (!swap_quiet_ready(now,g_jumped_at,g_swapped_at)) return false; // let a teleport settle first
   // The player stays visible: hiding it first left TBoGT's facial blend shapes of the old ped registered (see the header).
   n::ChangePlayerModel(player, model);
   g_pending = 0, g_swapped_at = GetTickCount();
@@ -102,13 +116,12 @@ bool change_player_model(n::Player player, std::uint32_t model) {
 }
 
 bool busy() { return g_pending || (g_swapped_at && GetTickCount() - g_swapped_at < kQuietMs); }
+void cancel_pending() { g_pending = 0; }
+void note_reposition() { g_jumped_at=GetTickCount(); g_have_pos=false; }
 
 void tick() {
   if (const n::Ped me = n::GetPlayerChar(n::GetPlayerId()); me && n::DoesCharExist(me)) {
-    const n::Vector3 p = n::GetCharCoordinates(me);
-    if (g_have_pos && std::fabs(p.x - g_last_pos.x) + std::fabs(p.y - g_last_pos.y) + std::fabs(p.z - g_last_pos.z) > kJumpM)
-      g_jumped_at = GetTickCount();
-    g_last_pos = p, g_have_pos = true;
+    observe_position(me);
   }
   static DWORD s_logged = 0;
   if ((g_stale || g_unbuilt) && GetTickCount() - s_logged > 5000) {

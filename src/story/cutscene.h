@@ -22,6 +22,7 @@ namespace ivc::story::cutscene {
 struct Callbacks {
   std::function<bool()> begin; // become the protagonist, remember where we were
   std::function<bool()> end;   // back to the joiner character, where we were
+  std::function<void()> abort; // release double; defer model-only restore if streaming/quiet gate never settled
 };
 void set_callbacks(Callbacks cb);
 

@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@
 #include "sync/car_follower.h"
 #include "sync/entity_protocol.h"
 #include "sync/puppet.h"
+#include "sync/npc_hit_protocol.h"
 
 namespace ivc::sync {
 
@@ -42,6 +44,9 @@ struct EntityStatus {
   bool live; // our copy is authoritative
   float x, y, z;
   std::uint32_t migrations;
+  float error_m = 0, gain = 1, steer = 0;
+  std::uint32_t snaps = 0;
+  bool blocked = false;
 };
 
 class EntitySync {
@@ -78,17 +83,38 @@ class EntitySync {
   // (clients delete their copies). The host's local entity is left to the script.
   void host_unregister_handle(natives::Handle handle, net::Session& net);
   // Networked id of one of the host's local entities (for blips), if it is networked.
-  std::optional<std::uint32_t> id_for_handle(natives::Handle handle) const;
+  std::optional<std::uint32_t> id_for_handle(natives::Handle handle, std::optional<EntityType> type = std::nullopt) const;
   // Our local copy of a networked entity (0 if unknown or not spawned yet).
   natives::Handle handle_for_id(std::uint32_t id) const;
+  natives::Vehicle vehicle_handle(std::uint32_t id) const;
   // The ped driver of a follower copy (null for other entities, or before it exists).
   Puppet* driver_for_id(std::uint32_t id);
   void host_delete_all(net::Session& net); // removes every networked entity everywhere
   void on_player_joined(std::uint8_t id, net::Session& net); // late joiner: resend creates/owners
   void on_player_left(std::uint8_t id);                       // its entities get reassigned next evaluation
 
+  // DPatch 2: one registry for player, story and ambient cars. Client cars are adopted
+  // by token; only the host allocates an id. Registered cars continue streaming empty.
+  std::optional<std::uint32_t> register_vehicle(natives::Vehicle car, std::uint8_t my_id, bool hosting, net::Session& net);
+  bool retained_vehicle(std::uint32_t id) const;
+  bool retained_entity(std::uint32_t id) const;
+  std::optional<std::uint8_t> owner_of(std::uint32_t id) const;
+  bool host_vehicle_owner(std::uint32_t id, std::uint8_t owner, net::Session& net);
+  void host_retain_vehicle(std::uint32_t id);
+  // Driver claims override proximity migration; supplied by the reliable seat coordinator.
+  std::function<std::optional<std::uint8_t>(std::uint32_t)> vehicle_driver;
+  std::function<bool(std::uint32_t)> vehicle_in_use;
+  bool released_player_copy(natives::Ped ped) const;
+  bool protected_occupant(natives::Ped ped) const;
+  natives::Ped seat_occupant(std::uint32_t vehicle, std::int8_t seat) const;
+  bool prepare_player_seat(std::uint32_t vehicle, std::int8_t seat, natives::Ped player);
+  std::function<bool(std::uint32_t, std::int8_t)> player_seat_claimed;
+  std::function<bool(std::uint8_t)> player_has_seat;
+  bool vehicle_physics_follow = true;
+  std::uint32_t vehicle_force_type = 1;
+
   // --- everyone ---
-  void on_message(const net::GameMessage& m, std::uint8_t my_id);
+  void on_message(const net::GameMessage& m, std::uint8_t my_id, bool hosting, net::Session& net);
   void tick(std::uint32_t now_ms, std::uint8_t my_id, bool hosting, const std::vector<PlayerPos>& players,
             net::Session& net);
   // Session ended: clients delete their copies; the host keeps its entities as plain
@@ -105,7 +131,7 @@ class EntitySync {
   // --- combat (M5) ---
   // Damage our player did to follower copies since the last call (copies sit on a
   // refilled health buffer, so local hits never kill them; the sim owner decides).
-  std::vector<Damage> collect_hits(natives::Ped attacker);
+  std::vector<Damage> collect_hits(natives::Ped attacker, std::uint8_t my_id, bool hosting, net::Session& net);
   // Damage reported against an entity: applied only if we are its sim owner.
   void apply_damage(std::uint32_t id, std::uint16_t amount, std::uint8_t my_id);
 
@@ -115,15 +141,25 @@ class EntitySync {
     EntityType type = EntityType::Ped;
     std::uint32_t model = 0;
     std::uint8_t sim_owner = 0;
+    std::uint32_t epoch = 1, registration_token = 0;
+    std::uint8_t origin = 255;
+    bool retained = false; // player-used ambient cars must not be released by an interest-zone scan
+    std::uint32_t last_use_ms = 0;
+    std::uint32_t car_shown_health = 1000;
+    float car_shown_engine = 1000.0f;
     natives::Handle handle = 0;
     bool live = false; // current mode of our local copy
+    bool received_state = false, buffered_health = false, local_death_reported = false;
+    std::uint16_t logical_health = 200;
+    std::uint32_t health_revision = 0, impact_until_ms = 0;
     EntityInterpolator interp;
     EntityState last{}; // latest pose we know (ours if live, else latest received)
     std::uint16_t seq = 0;
     std::uint32_t last_send_ms = 0;
     std::uint32_t migrations = 0;
     bool shown_dead = false; // follower: owner reported death, we killed our copy
-    bool pinned = false;     // host-only: never migrate (host always simulates)
+    bool police = false;
+    bool pinned = false;     // script-owned; replicated to protect story actors on clients too
     bool attached = false;   // attached to a parent: no stream in or out
     bool moving = false;     // precise entities: moving at the last send (a stop sends the rest pose)
     std::uint8_t rest_sends = 0;
@@ -135,8 +171,14 @@ class EntitySync {
     std::uint16_t own_shots = 0;
   };
 
+  void restore_native_health(Entity& e);
+  void apply_npc_hit(Entity& e, const NpcHit& hit, net::Session& net);
+  void publish_npc_health(Entity& e, net::Session& net);
+  void receive_npc_hit(const net::GameMessage& m, net::Session& net);
+  EntityCreate describe(const Entity& e) const;
   void apply_create(const EntityCreate& c, std::uint8_t my_id);
-  void set_owner(Entity& e, std::uint8_t owner, std::uint8_t my_id);
+  void set_owner(Entity& e, std::uint8_t owner, std::uint8_t my_id, std::uint32_t epoch);
+  void receive_vehicle_registration(const net::GameMessage& m, net::Session& net);
   bool ensure_spawned(Entity& e, std::uint8_t my_id);
   void make_live(Entity& e);
   void make_follower(Entity& e);
@@ -146,7 +188,14 @@ class EntitySync {
   void evaluate_ownership(const std::vector<PlayerPos>& players, std::uint8_t my_id, net::Session& net);
   void destroy_copy(Entity& e);
 
+  NpcHitSerials hit_serials_;
+  std::uint32_t next_hit_serial_ = 0;
   std::map<std::uint32_t, Entity> ents_;
+  struct PendingVehicle { natives::Vehicle handle; std::uint32_t model, sent_ms; };
+  std::map<std::uint32_t, PendingVehicle> pending_vehicles_;
+  std::map<std::pair<std::uint8_t, std::uint32_t>, std::uint32_t> registered_tokens_;
+  std::set<std::uint32_t> retired_; // tombstones: an old create cannot resurrect a deleted entity
+  std::uint32_t next_vehicle_token_ = 0;
   std::uint32_t next_id_ = 1;
   std::uint32_t next_ambient_id_ = 0;
   std::uint32_t last_eval_ms_ = 0;

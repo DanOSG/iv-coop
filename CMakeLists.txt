@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(iv-coop VERSION 0.9.1 LANGUAGES C CXX)
-add_compile_definitions(IVCOOP_VERSION="${PROJECT_VERSION}")
+set(IVCOOP_VERSION_SUFFIX " + DPatch 5" CACHE STRING "Optional label for diagnostic/test builds")
+add_compile_definitions(IVCOOP_VERSION="${PROJECT_VERSION}${IVCOOP_VERSION_SUFFIX}")
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
   message(FATAL_ERROR "GTA IV is a 32-bit game: configure with -A Win32 (use the 'x86' preset).")
@@ -70,6 +71,36 @@ target_compile_definitions(ivc_net PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECU
 target_compile_options(ivc_net PRIVATE ${IVCOOP_WARNINGS})
 target_link_libraries(ivc_net PUBLIC enet)
 
+# --- engine-independent regression tests ---
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(passenger-native-test tests/passenger_native_test.cpp)
+  target_include_directories(passenger-native-test PRIVATE src)
+  target_compile_options(passenger-native-test PRIVATE ${IVCOOP_WARNINGS})
+  add_test(NAME passenger-native-guard COMMAND passenger-native-test)
+  add_executable(player-group-test tests/player_group_test.cpp)
+  target_include_directories(player-group-test PRIVATE src)
+  target_compile_options(player-group-test PRIVATE ${IVCOOP_WARNINGS})
+  add_test(NAME player-group-lifecycle COMMAND player-group-test)
+  add_executable(npc-damage-test tests/npc_damage_test.cpp)
+  target_include_directories(npc-damage-test PRIVATE src)
+  target_compile_options(npc-damage-test PRIVATE ${IVCOOP_WARNINGS})
+  add_test(NAME npc-damage-police-protocol COMMAND npc-damage-test)
+  add_executable(cutscene-policy-test tests/cutscene_policy_test.cpp)
+  target_include_directories(cutscene-policy-test PRIVATE src)
+  target_compile_options(cutscene-policy-test PRIVATE ${IVCOOP_WARNINGS})
+  add_test(NAME cutscene-startup-lifecycle COMMAND cutscene-policy-test)
+  add_executable(vehicle-seats-test tests/vehicle_seats_test.cpp)
+  target_include_directories(vehicle-seats-test PRIVATE src)
+  target_compile_options(vehicle-seats-test PRIVATE ${IVCOOP_WARNINGS})
+  add_test(NAME vehicle-seat-arbitration COMMAND vehicle-seats-test)
+  add_executable(net-session-test tests/net_session_test.cpp)
+  target_link_libraries(net-session-test PRIVATE ivc_net)
+  target_compile_options(net-session-test PRIVATE ${IVCOOP_WARNINGS})
+  add_test(NAME enet-session-v8 COMMAND net-session-test)
+  set_tests_properties(enet-session-v8 PROPERTIES TIMEOUT 30)
+endif()
+
 # --- headless test client ---
 add_executable(iv-coop-bot tools/bot/main.cpp)
 target_compile_options(iv-coop-bot PRIVATE ${IVCOOP_WARNINGS})
@@ -93,6 +124,8 @@ add_library(iv-coop SHARED
   src/game/radio_probe.cpp
   src/game/radio.cpp
   src/game/player_slots.cpp
+  src/game/vehicle_engine.cpp
+  src/game/weapon_probe.cpp
   src/game/phone.cpp
   src/game/episode.cpp
   src/game/model_swap.cpp
@@ -122,7 +155,7 @@ add_library(iv-coop SHARED
   src/sync/cutscene_double.cpp
   src/sync/puppet.cpp
   src/sync/remote_players.cpp
-  src/sync/vehicle_sync.cpp
+  src/sync/vehicle_boarding.cpp
   src/sync/downed.cpp
   src/sync/invasion.cpp
   src/sync/drunk_sync.cpp
@@ -130,6 +163,7 @@ add_library(iv-coop SHARED
   src/sync/radio_sync.cpp
   src/sync/session_settings.cpp
   src/sync/ambient_sync.cpp
+  src/sync/police_sync.cpp
   src/sync/wallet.cpp
   src/sync/character.cpp
   src/sync/scream.cpp

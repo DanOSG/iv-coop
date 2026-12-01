@@ -64,8 +64,10 @@
 #include "story/npc_anims.h"
 #include "story/story_sync.h"
 #include "sync/ambient_sync.h"
+#include "sync/police_sync.h"
+#include "game/player_slots.h"
 #include "sync/entity_sync.h"
-#include "sync/vehicle_sync.h"
+#include "sync/vehicle_boarding.h"
 
 namespace ivc::coop {
 namespace {
@@ -88,8 +90,8 @@ struct Remote {
 Settings g_cfg;
 std::unique_ptr<net::Session> g_session; // created on first use, not inside DllMain
 std::map<std::uint8_t, Remote> g_remotes;
-sync::VehicleSync g_vehicles;
 sync::EntitySync g_entities;
+sync::VehicleBoarding g_boarding;
 bool g_was_host = false;
 std::uint32_t g_my_last_health = 0; // our player's health at the end of last frame
 
@@ -607,22 +609,129 @@ void handle_phone() {
 
 // Joiner during a replicated cutscene: IV casts the local player as the protagonist, so
 // switch to the protagonist's model for it, and put the player back where they were.
+bool g_deferred_cutscene_restore = false, g_cutscene_release_pending = false;
+std::uint32_t cutscene_restore_model() {
+  return g_client_mode && !g_restore_pending ? joiner_model_checked(g_original_model) : g_original_model;
+}
+n::Vector3 cutscene_car_side(n::Ped ped,float side=3.0f) {
+  auto at=n::GetOffsetFromCharInWorldCoords(ped,{side,0.0f,0.5f});
+  float ground=at.z;
+  if (n::invoke<bool>(0x6D902EE3 /* GET_GROUND_Z_FOR_3D_COORD */,at.x,at.y,at.z+2.0f,&ground) &&
+      std::fabs(ground-at.z)<3.0f) at.z=ground+0.5f;
+  return at;
+}
+bool detach_cutscene_actor(n::Ped me) {
+  if (!n::IsCharInAnyCar(me)) return true;
+  const auto car=n::StoreCarCharIsInNoSave(me);
+  if (!car || !n::DoesVehicleExist(car)) return false;
+  n::invoke(0x3DA4533F /* REMOVE_CHAR_FROM_CAR_MAINTAIN_POSITION */,me,car);
+  if (n::IsCharInAnyCar(me)) return false;
+  model_swap::note_reposition();
+  return true;
+}
 bool cutscene_begin() {
+  if (!g_client_mode || g_restore_pending) return false;
+  if (!sync::cutscene_double::active() && model_swap::busy()) return false;
   const n::Ped me = n::GetPlayerChar(n::GetPlayerId());
-  if (!me) return true;
+  if (!me || !n::DoesCharExist(me) || n::IsCharDead(me) || g_cutscene_release_pending) return false;
   // Our own character stays behind as a separate ped the player keeps steering (and that
   // the others see); the player ped becomes the cutscene's actor.
   if (!sync::cutscene_double::begin()) return false;
-  if (!swap_player_model(episode::protagonist_model())) return false; // "player": streaming, try next frame
-  return true;
+  if (n::IsCharInAnyCar(me)) {
+    // An entry task may have completed while OUR requested swap was waiting.
+    // Cancel only its pending marker; the actual post-swap quiet gate survives.
+    model_swap::cancel_pending();
+    if (model_swap::busy()) return false;
+    const auto side=cutscene_car_side(me,-3.0f);
+    const auto ss=session().status();
+    if (ss.mode==net::Mode::Joined)
+      g_boarding.handoff_local_actor(ss.my_id,me,sync::cutscene_double::ped(),g_entities);
+    // Even an unshared/scripted car must not be moved by model replacement or
+    // native START. Only our own actor is detached; no seat is invented for the clone.
+    if (!detach_cutscene_actor(me)) return false;
+    n::SetCharCoordinatesNoOffset(me,side);
+    n::invoke(0x07C76803 /* SET_CHAR_VELOCITY */,me,0.0f,0.0f,0.0f);
+    model_swap::note_reposition();
+  }
+  if (n::GetCharModel(me) != episode::protagonist_model()) {
+    if (!swap_player_model(episode::protagonist_model())) return false;
+  } else model_swap::cancel_pending();
+  return !model_swap::busy(); // native START can teleport the actor too: wait after a successful swap
+}
+bool restore_cutscene_model() {
+  const auto me = n::GetPlayerChar(n::GetPlayerId());
+  if (!me || !n::DoesCharExist(me)) return false;
+  const auto model = cutscene_restore_model();
+  if (model && n::GetCharModel(me) != model) {
+    if (n::IsCharInAnyCar(me)) {
+      model_swap::cancel_pending();
+      if (g_deferred_cutscene_restore || model_swap::busy()) return false;
+      // Normal restore still owns the cinematic actor, not the walking/driving
+      // stand-in. Don't replace its model while attached to a shared story car.
+      const auto side=cutscene_car_side(me,-3.0f);
+      if (!detach_cutscene_actor(me)) return false;
+      n::SetCharCoordinatesNoOffset(me,side);
+      n::invoke(0x07C76803 /* SET_CHAR_VELOCITY */,me,0.0f,0.0f,0.0f);
+      model_swap::note_reposition();
+    }
+    if (!swap_player_model(model)) return false;
+  } else model_swap::cancel_pending();
+  return !model_swap::busy(); // do not teleport/delete the double in the model-swap frame
+}
+void release_cutscene_double() {
+  if (model_swap::busy()) { g_cutscene_release_pending=true; return; }
+  g_cutscene_release_pending=false;
+  if (!sync::cutscene_double::active()) return; // no clone: don't even reposition the real actor
+  const auto standin=sync::cutscene_double::ped();
+  const auto me=n::GetPlayerChar(n::GetPlayerId());
+  if (!standin || !me || !n::DoesCharExist(me) || n::IsCharDead(me)) {
+    sync::cutscene_double::end();
+    log::warn("Cutscene return: missing stand-in/live actor; no player teleport");
+    return;
+  }
+  const bool in_car=n::IsCharInAnyCar(standin);
+  const auto back=in_car ? cutscene_car_side(standin) : n::GetCharCoordinates(standin);
+  const auto heading=n::GetCharHeading(standin);
+  // Coordinate setters on a seated protagonist can move the ENTIRE story/shared
+  // car. Detach only our own actual actor, and verify before any warp/teleport.
+  const bool detached=detach_cutscene_actor(me);
+  bool seated=false;
+  const auto ss=session().status();
+  if (detached && in_car && ss.mode==net::Mode::Joined)
+    seated=g_boarding.handoff_local_actor(ss.my_id,standin,me,g_entities);
+  sync::cutscene_double::end(); // delete only after the handoff attempt; never somebody else's occupant
+  if (seated) {
+    model_swap::note_reposition();
+    return; // keep the native seat and car velocity; NO root-coordinate teleport
+  }
+  // A failed native warp may itself have seated the actor elsewhere. Recheck;
+  // if it cannot be detached, keep its present position instead of moving a car.
+  if (!detached || !detach_cutscene_actor(me) || !std::isfinite(back.x) || !std::isfinite(back.y) || !std::isfinite(back.z)) {
+    log::warn("Cutscene return: foot fallback skipped; actor position/car preserved");
+    return;
+  }
+  n::SetCharCoordinatesNoOffset(me,back);
+  n::invoke(0x07C76803 /* SET_CHAR_VELOCITY */,me,0.0f,0.0f,0.0f);
+  if (std::isfinite(heading)) n::SetCharHeading(me,heading);
+  model_swap::note_reposition(); // deferred model restore can run later in this SAME tick
+  log::info("Cutscene return: foot fallback (stand-in was seated={})",in_car);
 }
 bool cutscene_end() {
-  const std::uint32_t model = g_client_mode && !g_restore_pending ? joiner_model_checked(g_original_model) : g_original_model;
-  if (model && !swap_player_model(model)) return false;
-  const n::Vector3 back = sync::cutscene_double::end(); // where our character walked to
-  if (const n::Ped me = n::GetPlayerChar(n::GetPlayerId()); me && (back.x || back.y))
-    n::SetCharCoordinatesNoOffset(me, back);
+  if (!restore_cutscene_model()) return false;
+  const auto model = cutscene_restore_model();
+  if (model && character::is_own_model(model)) character::apply_own(n::GetPlayerChar(n::GetPlayerId()));
+  release_cutscene_double();
+  g_deferred_cutscene_restore = false;
   return true;
+}
+void cutscene_abort() {
+  // Do not bypass the render-safety quiet gate or keep the player black/locked
+  // forever just because a model swap did not settle. Later retry at CURRENT
+  // position, never teleport them back again after they have resumed playing.
+  model_swap::cancel_pending();
+  if (model_swap::busy()) g_cutscene_release_pending = true;
+  else release_cutscene_double();
+  g_deferred_cutscene_restore = true;
 }
 
 // While a cutscene plays on a joiner, the host's puppet would double the protagonist (our player
@@ -643,97 +752,11 @@ void hide_puppets_in_cutscenes() {
   }
 }
 
-// Mission-provided vehicles (ARCHITECTURE): when the host's mission hands the protagonist
-// a car, partners never touch it; the lowest-id joiner spawns a duplicate (same model and
-// colours) on the nearest road node and drives, the other joiners warp into its passenger
-// seats. The duplicate goes when the mission lets go of its car (left as a normal car if
-// someone is in it).
-struct MissionCar {
-  n::Vehicle duplicate = 0; // ours, if we're the one who spawned it
-  bool boarded = false;     // passengers: we're in the lead joiner's duplicate
-  DWORD since = GetTickCount();
-};
-std::map<std::uint32_t, MissionCar> g_mission_cars; // by the mission car's entity id
-
-n::Vehicle spawn_duplicate(n::Vehicle source) {
-  const std::uint32_t model = n::GetCarModel(source);
-  n::RequestModel(model);
-  if (!n::HasModelLoaded(model)) return 0; // streaming: next frame
-  const n::Vector3 src = n::GetCarCoordinates(source);
-  const float src_heading = n::GetCarHeading(source);
-  n::Vector3 at{};
-  float heading = src_heading;
-  constexpr float kMinGap = 7.0f;
-  if (!n::GetClosestCarNodeWithHeading({src.x + 10.0f, src.y + 10.0f, src.z}, at, heading) ||
-      std::hypot(at.x - src.x, at.y - src.y) < kMinGap) {
-    const float rad = src_heading * 3.14159265f / 180.0f; // behind the mission car
-    at = {src.x + std::sin(rad) * 8.0f, src.y - std::cos(rad) * 8.0f, src.z};
-    heading = src_heading;
-  }
-  const n::Vehicle car = n::CreateCar(model, at);
-  n::MarkModelAsNoLongerNeeded(model);
-  if (!car) return 0;
-  n::invoke(0x75E40528, car, heading); // SET_CAR_HEADING
-  std::int32_t c1 = 0, c2 = 0, c3 = 0, c4 = 0;
-  n::GetCarColours(source, c1, c2);
-  n::GetExtraCarColours(source, c3, c4);
-  n::ChangeCarColour(car, c1, c2);
-  n::SetExtraCarColours(car, c3, c4);
-  return car;
-}
-
-void handle_mission_cars(std::uint8_t my_id) {
-  const n::Ped me = n::GetPlayerChar(n::GetPlayerId());
-  if (!me) return;
-  for (std::uint32_t id : story::mission_cars(g_entities)) g_mission_cars.try_emplace(id);
-  // The lead joiner (lowest id other than the host) drives the duplicate.
-  std::uint8_t lead = my_id;
-  for (const auto& [id, r] : g_remotes)
-    if (id != net::kHostId && id < lead) lead = id;
-  for (auto it = g_mission_cars.begin(); it != g_mission_cars.end();) {
-    MissionCar& mc = it->second;
-    const n::Vehicle source = g_entities.handle_for_id(it->first);
-    if (!source || !n::DoesVehicleExist(source)) { // the mission let go of its car
-      if (mc.duplicate && n::DoesVehicleExist(mc.duplicate)) {
-        if (n::IsCharInCar(me, mc.duplicate) || n::GetDriverOfCar(mc.duplicate))
-          n::invoke(0x20C76FD1, &mc.duplicate); // MARK_CAR_AS_NO_LONGER_NEEDED: a normal car now
-        else
-          n::DeleteCar(mc.duplicate);
-      }
-      it = g_mission_cars.erase(it);
-      continue;
-    }
-    if (lead == my_id) {
-      if (!mc.duplicate) {
-        mc.duplicate = spawn_duplicate(source);
-        if (mc.duplicate) {
-          if (n::IsCharInAnyCar(me)) n::WarpCharFromCarToCoord(me, n::GetCharCoordinates(me));
-          n::WarpCharIntoCar(me, mc.duplicate);
-          log::info("Mission car: spawned a duplicate of entity {} for the partners", it->first);
-        }
-      }
-    } else if (!mc.boarded && GetTickCount() - mc.since < 30000) {
-      // Ride in the lead joiner's duplicate once it shows up as their vehicle.
-      const auto lead_it = g_remotes.find(lead);
-      const n::Vehicle dup = lead_it != g_remotes.end() ? g_vehicles.handle_for(lead_it->second.vehicle_id) : 0;
-      if (dup && n::DoesVehicleExist(dup)) {
-        const std::uint32_t seats = n::GetMaximumNumberOfPassengers(dup);
-        for (std::uint32_t seat = 0; seat < seats && seat < 8; ++seat)
-          if (n::IsCarPassengerSeatFree(dup, seat)) {
-            if (n::IsCharInAnyCar(me)) n::WarpCharFromCarToCoord(me, n::GetCharCoordinates(me));
-            n::WarpCharIntoCarAsPassenger(me, dup, seat);
-            mc.boarded = true;
-            log::info("Mission car: riding in the lead joiner's duplicate (seat {})", seat);
-            break;
-          }
-      }
-    }
-    ++it;
-  }
-}
+// DPatch 2: mission cars are shared entities too. Do not auto-spawn duplicate
+// cars or warp partners into another joiner's duplicate; use the seat coordinator.
 
 void configure_cutscenes() {
-  story::cutscene::set_callbacks({cutscene_begin, cutscene_end});
+  story::cutscene::set_callbacks({cutscene_begin, cutscene_end, cutscene_abort});
 }
 
 } // namespace
@@ -749,9 +772,14 @@ void configure(const Settings& s) {
     const auto it = g_remotes.find(net::kHostId);
     return it != g_remotes.end() ? it->second.puppet.ped() : 0;
   });
-  g_vehicles.interp_delay_ms = s.interp_delay_ms;
-  g_vehicles.physics_follow = s.physics_follow;
-  g_vehicles.force_type = s.vehicle_force_type;
+  g_entities.interp_delay_ms = s.interp_delay_ms;
+  g_entities.send_hz = s.send_hz;
+  g_entities.vehicle_physics_follow = s.physics_follow;
+  g_entities.vehicle_force_type = s.vehicle_force_type;
+  g_entities.vehicle_driver = [](std::uint32_t id) { return g_boarding.driver(id); };
+  g_entities.vehicle_in_use = [](std::uint32_t id) { return g_boarding.in_use(id); };
+  g_entities.player_seat_claimed = [](std::uint32_t id, std::int8_t seat) { return g_boarding.seat_claimed(id, seat); };
+  g_entities.player_has_seat = [](std::uint8_t id) { return g_boarding.claim(id).has_value(); };
 }
 
 void tick() {
@@ -769,6 +797,13 @@ void tick() {
   handle_phone();
   story::sounds::client_tick();
   story::cutscene::client_tick(); // also after leaving, to finish a restore
+  if (g_cutscene_release_pending && !model_swap::busy()) release_cutscene_double();
+  if (g_deferred_cutscene_restore && !g_cutscene_release_pending && !story::cutscene::playing() && restore_cutscene_model()) {
+    const auto model = cutscene_restore_model();
+    if (model && character::is_own_model(model)) character::apply_own(n::GetPlayerChar(n::GetPlayerId()));
+    g_deferred_cutscene_restore = false;
+    log::info("Cutscene: deferred model restoration complete");
+  }
   sync::cutscene_double::tick();
   story::scene_cam::client_tick(session_settings::current().scenes_watch); // likewise
   hide_puppets_in_cutscenes();
@@ -871,6 +906,7 @@ void tick() {
         remote(e.id).name = e.text;
         if (net.status().mode == net::Mode::Hosting) {
           g_entities.on_player_joined(e.id, net);
+          g_boarding.on_joined(net);
           story::host_on_player_joined(e.id, net);
           attach_sync::host_on_player_joined(net);
           ped_looks::host_on_player_joined(net);
@@ -882,8 +918,9 @@ void tick() {
       case K::Left:
         log::info("Player {} '{}' left", e.id, e.text);
         drop_remote(e.id);
-        g_vehicles.drop_owner(e.id);
+        g_boarding.on_left(e.id, net.status().mode == net::Mode::Hosting, net);
         g_entities.on_player_left(e.id);
+        sync::police::on_player_left(e.id);
         break;
       case K::Connected:
         log::info("Connected; we are player {} ({})", e.id, e.role == net::Role::Invader ? "invader" : "co-op");
@@ -904,13 +941,12 @@ void tick() {
         drop_all();
         episode_sync::clear();
         race_sync::clear();
-        g_vehicles.clear();
+        g_boarding.clear();
         g_entities.clear(g_was_host);
         attach_sync::clear();
         story::clear();
         ped_looks::clear();
         vehicle_props::clear();
-        g_mission_cars.clear();
         steam_relay::stop();
         steam::leave_lobby();
         g_invading = false;
@@ -933,6 +969,7 @@ void tick() {
   const std::uint32_t now = net::steady_ms();
   const net::SessionStatus ss = net.status();
   const bool active = ss.mode == net::Mode::Hosting || ss.mode == net::Mode::Joined;
+  if (active) g_was_host = ss.mode == net::Mode::Hosting;
   {
     const n::Ped p = n::GetPlayerChar(n::GetPlayerId());
     update_client_mode(p && n::DoesCharExist(p) ? p : 0);
@@ -940,16 +977,15 @@ void tick() {
   auto local = sync::capture_local(now);
   const n::Ped me = local ? sync::capture_ped() : 0;
 
-  // Which vehicle/seat we're in, and the state of the vehicle if we're its sim owner.
-  std::optional<sync::VehicleState> owned;
-  if (local) {
-    const auto puppet_of = [](n::Ped ped) -> std::optional<std::uint8_t> {
-      for (const auto& [id, r] : g_remotes)
-        if (r.puppet.ped() == ped) return id;
-      return std::nullopt;
-    };
-    owned = g_vehicles.capture_local(me, ss.my_id, *local, now, puppet_of);
-  }
+  // DPatch 2: all cars use EntitySync. Seats are reliable host decisions rather
+  // than an instruction to warp a puppet into whatever seat a snapshot claims.
+  g_entities.player_ped = [my_id = ss.my_id](std::uint8_t id) -> n::Ped {
+    if (id == my_id) return sync::capture_ped();
+    const auto it = g_remotes.find(id);
+    return it != g_remotes.end() ? it->second.puppet.ped() : 0;
+  };
+  g_boarding.tick(active, g_was_host, ss.my_id, me, now, g_entities, net);
+  if (local) g_boarding.capture(me, ss.my_id, *local, g_entities);
 
   // Fixed cadence: advance the send clock by whole intervals so uneven frame times don't
   // drag the rate below send_hz; after a long stall (pause), resync instead of bursting.
@@ -958,7 +994,6 @@ void tick() {
     g_last_send = (now - g_last_send >= 4 * interval) ? now : g_last_send + interval;
     local->seq = ++g_seq;
     net.send_state(*local);
-    if (owned) net.send_vehicle(*owned);
   }
 
   // Only players currently in the session count. Packets from a player who just left can
@@ -984,9 +1019,9 @@ void tick() {
   }
   for (const auto& u : net.drain_states())
     if (in_session(u.id)) remote(u.id).interp.push(u.state, u.arrival_ms);
-  for (const auto& u : net.drain_vehicles())
-    if (in_session(u.id)) g_vehicles.push_remote(u);
-  g_vehicles.update_remote(now, me); // stand-in cars first, so puppets can be seated in them
+  // Protocol v7 uses entity states for every car. Drain the legacy lane, but never
+  // instantiate a second vehicle from it (headless tools may still emit it).
+  net.drain_vehicles();
 
   // Everyone's position, for entity sim-ownership decisions (host).
   std::vector<sync::PlayerPos> positions;
@@ -1013,11 +1048,13 @@ void tick() {
         r.puppet.apply_outfit(*smp);
         character::on_puppet(id, r.puppet.ped());
         const bool down = (smp->flags & sync::PlayerState::kDowned) != 0;
-        const n::Vehicle veh = g_vehicles.handle_for(smp->vehicle_id);
+        const auto claim = g_boarding.claim(id);
+        const n::Vehicle veh = claim ? g_entities.vehicle_handle(claim->vehicle) : 0;
         ip.ped = r.puppet.ped(), ip.car = veh;
         if (veh) {
           r.pose.up(r.puppet.ped());
-          r.puppet.sit_in(veh, smp->seat);
+          g_entities.prepare_player_seat(claim->vehicle, claim->seat, r.puppet.ped());
+          r.puppet.sit_in(veh, claim->seat, claim->confirmed);
         } else {
           // On foot, or their car hasn't arrived here yet: follow their position on foot.
           if (r.puppet.in_vehicle()) r.puppet.leave_vehicle(at);
@@ -1038,7 +1075,12 @@ void tick() {
         r.puppet.show_health(smp->health);
         r.health = smp->health, r.weapon = smp->weapon, r.dead = (smp->flags & sync::PlayerState::kDead) != 0;
         r.wanted = smp->wanted;
-        r.vehicle_id = smp->vehicle_id;
+        const bool police_active = sync::police::host_active() && their_role == net::Role::Coop && !r.dead;
+        std::uint8_t native_wanted = 0;
+        if (police_active && player_slots::police_wanted_increase(r.puppet.ped(), native_wanted))
+          sync::police::observe_native_wanted(id, native_wanted, net);
+        player_slots::police_interest(r.puppet.ped(), sync::police::wanted_for(id), police_active);
+        r.vehicle_id = claim ? claim->vehicle : sync::kNoVehicle;
         r.downed = down;
         r.puppet.set_downed_marker(r.downed);
         {
@@ -1101,10 +1143,24 @@ void tick() {
 
   // Networked entities (M4) and combat messages (M5).
   if (active) {
-    g_was_host = ss.mode == net::Mode::Hosting;
     process_pending_spawn(me);
     const bool is_invader = ss.my_role == net::Role::Invader;
+    // Capture physical hits BEFORE posing followers or processing a newer HP
+    // snapshot. NPC hits use reliable, serialised host arbitration (message82).
+    for (const auto& hit : g_entities.collect_hits(me, ss.my_id, g_was_host, net)) {
+      net.send_game(sync::encode_damage(hit), true);
+      log::info("Hit vehicle entity {} for {}", hit.target, hit.amount);
+    }
     for (const auto& m : net.drain_game()) {
+      if (!in_session(m.from)) continue;
+      if (sync::police::is_msg(m.data)) {
+        sync::police::on_message(m, g_was_host, net);
+        continue;
+      }
+      if (sync::is_seat_message(m.data)) {
+        g_boarding.on_message(m, g_was_host, ss.my_id, g_entities, net);
+        continue;
+      }
       if (!in_session(m.from)) continue;
       if (episode_sync::is_msg(m.data)) {
         episode_sync::on_message(m, ss.mode == net::Mode::Hosting);
@@ -1237,7 +1293,7 @@ void tick() {
         continue;
       }
       if (story::client_on_message(m, g_entities)) continue; // story text/blips from the host
-      g_entities.on_message(m, ss.my_id);
+      g_entities.on_message(m, ss.my_id, g_was_host, net);
     }
     // Story (M6): the host sends what its story scripts did this frame; clients retry
     // blips whose entity copy wasn't there yet.
@@ -1247,7 +1303,6 @@ void tick() {
       const auto host_remote = g_remotes.find(net::kHostId);
       if (!is_invader) story::client_tick(g_entities, host_remote != g_remotes.end() ? host_remote->second.puppet.ped() : 0);
       ped_looks::client_tick(g_entities);
-      if (!is_invader) handle_mission_cars(ss.my_id);
     }
     {
       // Invasions: the host's window; an invader's spawn and hunt.
@@ -1272,7 +1327,7 @@ void tick() {
       }
     }
     g_entities.player_ped = [my_id = ss.my_id](std::uint8_t id) -> n::Ped {
-      if (id == my_id) return n::GetPlayerChar(n::GetPlayerId());
+      if (id == my_id) return sync::capture_ped();
       const auto it = g_remotes.find(id);
       return it != g_remotes.end() ? it->second.puppet.ped() : 0;
     };
@@ -1281,10 +1336,6 @@ void tick() {
     sync::ambient::tick(now, true, g_was_host, session_settings::current().ambient_sync, ss.my_id, positions, g_entities, net);
     g_entities.tick(now, ss.my_id, g_was_host, positions, net);
     vehicle_props::tick(true, g_was_host, g_entities, net);
-    for (const auto& hit : g_entities.collect_hits(me)) {
-      net.send_game(sync::encode_damage({hit.kind, hit.target, hit.amount, local ? local->weapon : 0}), true);
-      log::info("Hit entity {} for {}", hit.target, hit.amount);
-    }
   }
   if (!active) {
     invasion::Frame none;
@@ -1315,7 +1366,10 @@ void tick() {
                 r.dead ? " (DEAD)" : "", r.weapon, r.wanted);
   }
 
-  const auto vehicles = g_vehicles.status();
+  std::vector<sync::RemoteVehicleStatus> vehicles;
+  for (const auto& e : entities)
+    if (e.type == sync::EntityType::Vehicle && !e.live)
+      vehicles.push_back({e.id, e.sim_owner, e.spawned, e.error_m, e.snaps, e.gain, e.blocked, e.steer});
   static std::uint32_t last_vlog = now;
   if (!vehicles.empty() && now - last_vlog >= 10000) {
     last_vlog = now;
@@ -1368,7 +1422,7 @@ natives::Ped puppet_ped(std::uint8_t id) {
 natives::Vehicle puppet_vehicle(std::uint8_t id) {
   const auto it = g_remotes.find(id);
   if (it == g_remotes.end() || it->second.vehicle_id == sync::kNoVehicle) return 0;
-  return g_vehicles.handle_for(it->second.vehicle_id);
+  return g_entities.vehicle_handle(it->second.vehicle_id);
 }
 
 void leave() {

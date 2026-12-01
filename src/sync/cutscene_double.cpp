@@ -50,7 +50,15 @@ bool begin() {
   const std::uint32_t model = n::GetCharModel(me);
   n::RequestModel(model);
   if (!n::HasModelLoaded(model)) return false;
-  const n::Vector3 at = n::GetCharCoordinates(me);
+  n::Vector3 at = n::GetCharCoordinates(me);
+  if (n::IsCharInAnyCar(me)) {
+    // Never spawn a solid on-foot clone in the shared car's body/other seats.
+    // The coordinator can move it into OUR confirmed seat immediately after.
+    at=n::GetOffsetFromCharInWorldCoords(me,{3.0f,0.0f,0.5f});
+    float ground=at.z;
+    if (n::invoke<bool>(0x6D902EE3 /* GET_GROUND_Z_FOR_3D_COORD */,at.x,at.y,at.z+2.0f,&ground) &&
+        std::fabs(ground-at.z)<3.0f) at.z=ground+0.5f;
+  }
   const float heading = n::GetCharHeading(me);
   const std::uint32_t health = n::GetCharHealth(me), armour = n::GetCharArmour(me);
   const std::uint32_t weapon = n::GetCurrentCharWeapon(me);
@@ -80,6 +88,13 @@ bool begin() {
 void tick() {
   if (!g_ped) return;
   if (!n::DoesCharExist(g_ped)) { g_ped = 0; return; }
+  if (n::IsCharInAnyCar(g_ped)) {
+    // Foot tasks (or freezing a distant seated ped) fight the car controller.
+    // This stand-in has walking controls, NOT a native local player's driving pad.
+    n::FreezeCharPosition(g_ped,false);
+    g_moving=false, g_last_task=0;
+    return;
+  }
   const n::Ped actor = n::GetPlayerChar(n::GetPlayerId());
   const n::Vector3 pos = n::GetCharCoordinates(g_ped);
   const bool distant = actor && n::DoesCharExist(actor) &&

@@ -37,6 +37,7 @@ struct PlayerState {
   static constexpr std::uint8_t kDowned = 4; // down, waiting for a revive (sync/downed)
   static constexpr std::uint8_t kRagdoll = 8; // knocked over (vehicle, explosion, fall...): copies ragdoll too
   static constexpr std::uint8_t kOnFire = 16;
+  static constexpr std::uint8_t kDriveby = 32; // native in-car gun pose (not guessed from wanted/heading)
 
   // Outfit (M6d): drawable + texture variation for each of the 11 ped components.
   std::uint8_t drawable[11] = {};

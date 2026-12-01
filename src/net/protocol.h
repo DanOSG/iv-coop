@@ -19,7 +19,10 @@ namespace ivc::net {
 
 // 2: vehicle id/seat in PlayerState, VehicleState. 3: game-message lane (entities).
 // 4: combat fields in PlayerState. 5: outfit in PlayerState. 6: roles (co-op / invader) in Hello and the roster.
-inline constexpr std::uint16_t kProtocolVersion = 6;
+// 7 (DPatch 2): unified vehicle entities, authority epochs and reliable seat arbitration.
+// 8 (DPatch 4): replicated story/police classification and reliable NPC hit authority.
+// 9 (DPatch 5): actor-specific wanted/revisions and extended vehicle/combat state.
+inline constexpr std::uint16_t kProtocolVersion = 9;
 
 // Message types >= kFirstGameMsg are "game messages": [type][sender id][payload]. The
 // session layer doesn't interpret them; the host stamps the sender id and relays them to
@@ -68,7 +71,7 @@ enum class MsgType : std::uint8_t {
 };
 
 using Name = std::array<char, kNameLen>;
-using ModVersion = std::array<char, 16>; // IVCOOP_VERSION text, appended to Hello (informational)
+using ModVersion = std::array<char, 32>; // IVCOOP_VERSION text, appended to Hello (informational)
 
 inline std::uint32_t reject_data(Reject r) { return static_cast<std::uint32_t>(r) | (std::uint32_t{kProtocolVersion} << 8); }
 inline Reject reject_reason(std::uint32_t data) { return static_cast<Reject>(data & 0xFF); }

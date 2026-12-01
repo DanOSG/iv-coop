@@ -5,8 +5,10 @@
 #include <MinHook.h>
 
 #include <array>
+#include <algorithm>
 
 #include "core/log.h"
+#include "game/player_group.h"
 
 namespace ivc::player_slots {
 namespace {
@@ -55,7 +57,9 @@ struct Slot {
   void* obj = nullptr; // CPed*
   n::Ped ped = 0;      // script handle
   bool in_use = false;
+  int police_wanted = -1;
   std::uint32_t model = kProtagonistModel;
+  std::uint32_t group = kNoPedGroup; // retained with the parked slot, not allocated on every join
 };
 
 constexpr std::uintptr_t kPedPool = 0x18B6F1C, kFnPoolAt = 0x499D20; // script handle -> CPed*
@@ -138,16 +142,63 @@ bool wear(std::uint32_t i, std::uint32_t model) {
     return false;
   }
   s.ped = ped, s.obj = obj, s.model = model;
+  s.police_wanted = -1;
   log::info("PlayerSlots: slot {} now wears 0x{:08X} (ped {})", slot, model, ped);
   return true;
 }
 
 void park(n::Ped ped) {
+  police_interest(ped, 0, false);
+  // Detach BEFORE moving the parked slot underground. Moving a seated player
+  // ped can otherwise take the shared vehicle (and its real passenger) with it.
+  if (n::IsCharInAnyCar(ped)) {
+    n::WarpCharFromCarToCoord(ped, n::GetCharCoordinates(ped));
+    log::info("PlayerSlots: unseated ped {} before parking (DPatch 2)", ped);
+  }
   n::ClearCharTasks(ped);
   n::SetCharVisible(ped, false);
   n::SetCharCollision(ped, false);
   n::SetCharCoordinatesNoOffset(ped, {0.0f, 0.0f, -100.0f});
   n::FreezeCharPosition(ped, true);
+}
+
+// GTAIV.exe 1.2.0.59: vehicle-entry query 0xD37EE0 calls CPed::GetGroup
+// (0x9E87D0), adds 8 and counts followers at 0xB4BF90 without a null check.
+// Our remote-style factory does not set up a group: group == null -> ecx == 8
+// -> read [ecx+4] at 0xB4BF92, exactly the crash in issue #2 (driver AND passenger).
+// Supply a real, private engine group instead of suppressing the exception or
+// adding the puppet to the local protagonist's story/mission group.
+struct GroupApi {
+  std::uint32_t group_of(n::Ped ped) {
+    std::uint32_t group = kNoPedGroup;
+    invoke(0x58E53B06 /* GET_PED_GROUP_INDEX */, ped, &group);
+    return group;
+  }
+  bool exists(std::uint32_t group) { return invoke<bool>(0x3D385F6D /* DOES_GROUP_EXIST */, group); }
+  bool ped_exists(n::Ped ped) { return n::DoesCharExist(ped); }
+  n::Ped leader_of(std::uint32_t group) {
+    n::Ped leader = 0;
+    invoke(0x5DBB46B5 /* GET_GROUP_LEADER */, group, &leader);
+    return leader;
+  }
+  std::uint32_t create() {
+    std::uint32_t group = kNoPedGroup;
+    invoke(0x78300C0C /* CREATE_GROUP */, false, &group, true);
+    return group;
+  }
+  void set_leader(std::uint32_t group, n::Ped ped) { invoke(0x04C85E23 /* SET_GROUP_LEADER */, group, ped); }
+};
+
+bool prepare_group(Slot& s) {
+  GroupApi api;
+  const std::uint32_t before = api.group_of(s.ped);
+  if (!ensure_ped_group(s.ped, s.group, api)) {
+    log::error("PlayerSlots: no vehicle-entry group for ped {}; keeping the slot parked", s.ped);
+    return false;
+  }
+  if (before == kNoPedGroup)
+    log::info("PlayerSlots: vehicle-entry group {} attached to ped {} (DPatch 2)", api.group_of(s.ped), s.ped);
+  return true;
 }
 
 void place(n::Ped ped, const n::Vector3& at, float heading) {
@@ -172,6 +223,7 @@ n::Ped acquire(const n::Vector3& at, float heading, std::uint32_t model) {
       continue;
     }
     if (!wear(i, model)) return 0;
+    if (!prepare_group(s)) { park(s.ped); return 0; }
     // Left where it was parked: the puppet moves it once the slot has settled (sync/puppet). Teleporting a recycled
     // slot's player across the map in this frame crashed an engine worker reading the slot's stale data.
     (void)at, (void)heading;
@@ -207,6 +259,7 @@ n::Ped acquire(const n::Vector3& at, float heading, std::uint32_t model) {
     invoke(kSetPoliceIgnorePlayer, p, true);
     invoke(kSetEveryoneIgnorePlayer, p, true);
     if (!wear(i, model)) return 0;
+    if (!prepare_group(s)) { park(s.ped); return 0; }
     place(s.ped, at, heading);
     s.in_use = true;
     log::info("PlayerSlots: created slot {} (ped {})", slot, s.ped);
@@ -246,6 +299,52 @@ bool is_slot_object(const void* ped_object) {
   if (!ped_object) return false;
   for (const Slot& s : g_slots)
     if (s.obj == ped_object) return true;
+  return false;
+}
+
+bool police_ignored(n::Ped ped, bool& ignored) {
+  if (!ped || !n::DoesCharExist(ped)) return false;
+  const auto object = reinterpret_cast<std::uintptr_t>(object_of(ped));
+  if (!object) return false;
+  // BB5120: CPed +228 -> CPlayerInfo; +70 +5A, bit0 is police ignore.
+  std::uintptr_t info = 0;
+  SIZE_T copied = 0;
+  std::uint8_t flags = 0;
+  if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(object + 0x228), &info, sizeof(info), &copied) ||
+      copied != sizeof(info) || !info ||
+      !ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(info + 0xCA), &flags, sizeof(flags), &copied) ||
+      copied != sizeof(flags)) return false;
+  ignored = (flags & 1) != 0;
+  return true;
+}
+
+void police_interest(n::Ped ped, std::uint8_t wanted, bool enabled) {
+  for (std::uint32_t i = 0; i < kSlots; ++i) {
+    auto& s = g_slots[i];
+    if (s.ped != ped || !alive(i)) continue;
+    if (!enabled && s.police_wanted < 0) return;
+    const auto level = enabled ? static_cast<int>(std::min<std::uint8_t>(wanted, 6)) : -1;
+    if (s.police_wanted == level) return;
+    const auto player = invoke<n::Player>(kConvertIntToPlayerIndex, kFirstSlot + i);
+    invoke(kSetPoliceIgnorePlayer, player, !enabled);
+    invoke(kSetEveryoneIgnorePlayer, player, !enabled);
+    invoke(0x60C80EC9 /* ALTER_WANTED_LEVEL */, player, enabled ? level : 0);
+    invoke(0x705A6ED9 /* APPLY_WANTED_LEVEL_CHANGE_NOW */, player);
+    s.police_wanted = level;
+    return;
+  }
+}
+
+bool police_wanted_increase(n::Ped ped, std::uint8_t& level) {
+  for (std::uint32_t i = 0; i < kSlots; ++i) {
+    const auto& s = g_slots[i];
+    if (!s.in_use || s.ped != ped || s.police_wanted < 0 || !alive(i)) continue;
+    const auto player = invoke<n::Player>(kConvertIntToPlayerIndex, kFirstSlot + i);
+    const auto actual = std::min<std::uint32_t>(n::StoreWantedLevel(player), 6);
+    if (actual <= static_cast<std::uint32_t>(s.police_wanted)) return false;
+    level = static_cast<std::uint8_t>(actual);
+    return true;
+  }
   return false;
 }
 

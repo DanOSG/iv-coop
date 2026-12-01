@@ -39,6 +39,9 @@ void host_tick(bool hosting, net::Session& net);
 void client_apply(std::span<const std::uint8_t> msg);
 // Every frame; `watch` is the session's Scenes setting. Also runs outside a session to finish a teardown.
 void client_tick(bool watch);
+// Release only our mirrored camera/control/fade before native replay takes over.
+// Returns whether an owned fade-out was released.
+bool suspend_for_cutscene();
 // Session over: give the joiner their camera, control and screen back.
 void clear();
 

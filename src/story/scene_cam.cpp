@@ -226,6 +226,14 @@ void client_apply(std::span<const std::uint8_t> msg) {
   }
 }
 
+bool suspend_for_cutscene() {
+  const bool owned_black = g_faded_out;
+  g_pending_fades.clear();
+  if (g_cam_live || g_control_taken) teardown();
+  if (g_faded_out) fade_in();
+  return owned_black;
+}
+
 void client_tick(bool watch) {
   const DWORD now = GetTickCount();
   const bool cutscene_on = cutscene::playing();
