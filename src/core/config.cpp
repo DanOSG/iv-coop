@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <format>
 #include <string>
 
@@ -89,7 +90,10 @@ Config load_config(const std::filesystem::path& ini) {
   n.join_address = read_str(p, L"Net", L"JoinAddress", n.join_address);
   n.port = static_cast<std::uint16_t>(read_int(p, L"Net", L"Port", n.port));
   n.bind_address = read_str(p, L"Net", L"BindAddress", n.bind_address);
-  n.send_hz = static_cast<std::uint32_t>(read_int(p, L"Net", L"SendHz", static_cast<int>(n.send_hz)));
+  n.send_hz = static_cast<std::uint32_t>(std::clamp(read_int(p,L"Net",L"SendHz",10),1,10));
+  // Sparse profile is an explicit performance ceiling, including existing INIs.
+  n.realtime_hz = static_cast<std::uint32_t>(std::clamp(read_int(p,L"Net",L"RealtimeHz",20),1,20));
+  n.realtime_interp_ms = static_cast<std::uint32_t>(std::clamp(read_int(p,L"Net",L"RealtimeInterpMs",100),100,500));
   n.interp_delay_ms =
       static_cast<std::uint32_t>(read_int(p, L"Net", L"InterpDelayMs", static_cast<int>(n.interp_delay_ms)));
   n.puppet_model = read_str(p, L"Net", L"PuppetModel", n.puppet_model);

@@ -59,6 +59,9 @@ void tick(const Frame& f, net::Session& net);
 void on_message(const net::GameMessage& m, std::uint8_t my_id);
 // The local player is down (sent in PlayerState flags).
 bool local_downed();
+// Only for an accepted owner's kDead snapshot. Scoped exact-object bypass of
+// copy HP floor, never the native hero/controlled stand-in. Returns admission.
+bool replica_owner_death(natives::Ped ped);
 // Damage from a remote player while on a mission: never below the downed threshold.
 std::uint32_t floor_health(std::uint32_t health);
 void clear();

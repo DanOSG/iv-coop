@@ -108,6 +108,13 @@ void draw_status() {
 
     ImGui::Separator();
     const coop::Status c = coop::status();
+    if (c.session.mode == net::Mode::Hosting || c.session.mode == net::Mode::Joined) {
+      ImGui::Text("player queue %.1f Hz | RX(sum) %.1f Hz", c.state_enqueue_hz, c.state_receive_hz);
+      ImGui::Text("game ticks %.1f Hz | max gap %u ms", c.game_tick_hz, c.max_tick_gap_ms);
+      const auto tick_age = net::steady_ms() - c.last_game_tick_ms;
+      ImGui::TextColored(tick_age > 500 ? ImVec4(1,0.3f,0.3f,1) : ImVec4(0.7f,0.9f,0.7f,1),
+                         "last game tick %u ms ago", tick_age);
+    }
     const auto& s = c.session;
     if (c.recording)
       ImGui::TextColored(ImVec4(1, 0.25f, 0.25f, 1), "(*) REC  %u:%02u   story messages sent: %u   [Ctrl+Shift+R stop]",

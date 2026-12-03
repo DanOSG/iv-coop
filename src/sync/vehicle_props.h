@@ -9,10 +9,12 @@
 //     bursting/fixing tyres, FIX_CAR, siren, lights, hazard/indicators, taxi lights, livery, colours,
 //     visibility, extras are captured and mirrored on every other copy.
 //   - Damage: siren, taxi light, burst tyres, smashed windows and damaged doors are read off the
-//     vehicle's authoritative copy (the host's, or the sim owner's if that is a client) and
-//     sent when they change.
+//     sim owner's copy. Reliable follower break deltas are merged by that owner,
+//     even when HP stayed unchanged. Binary side glass only, not crack geometry.
 //
-// Message (type 55): [type][sender][kind: 0 appearance, 1 state, 2 op][entity id u32] + payload.
+// Type55: kind0 host appearance, kind2 host op; kind1 owner state and kind3
+// local break report include epoch/declared owner/serial/repair generation.
+// Host late-join replay preserves the original state owner/epoch/serial/time.
 
 #include <cstdint>
 #include <span>
@@ -28,9 +30,14 @@ inline bool is_msg(std::span<const std::uint8_t> d) { return !d.empty() && d[0] 
 
 // Capture hooks; call before native_hooks::install().
 void register_hooks();
+// Game-thread cue from native property callbacks or observed HP/engine damage.
+// Coalesced by exact native handle; no full native inspection in the callback.
+void notify_changed(natives::Vehicle vehicle,bool appearance=false);
 // Game thread, every frame.
 void tick(bool in_session, bool hosting, sync::EntitySync& ents, net::Session& net);
-void on_message(const net::GameMessage& m);
+// Measure follower break outcomes before entity reconciliation/native replay.
+void collect_damage(bool active,sync::EntitySync& ents,net::Session& net);
+void on_message(const net::GameMessage& m,sync::EntitySync& ents,net::Session& net);
 // Host: someone joined; resend everything we know.
 void host_on_player_joined(net::Session& net);
 void clear();

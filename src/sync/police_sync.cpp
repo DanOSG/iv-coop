@@ -1,6 +1,13 @@
 #include "sync/police_sync.h"
+#include <windows.h>
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <map>
+#include <set>
+#include "core/game_version.h"
+#include "game/native_hooks.h"
+#include "sync/entity_sync.h"
 #include "core/log.h"
 #include "game/natives.h"
 #include "game/player_slots.h"
@@ -20,6 +27,53 @@ std::array<bool, net::kMaxPlayers> g_pending_crime{};
 WantedLedger g_wanted;
 NpcHitSerials g_reports;
 std::uint32_t serial() { if (!++g_serial) ++g_serial; return g_serial; }
+bool g_have_radar=false,g_remote_radar_supported=false,g_remote_radar=true;
+bool g_radar_leased=false,g_original_radar=true;
+std::uint32_t g_radar_serial=0,g_radar_sent_at=0,g_marker_update=0;
+struct CopMarker { n::Ped ped=0; n::Blip blip=0; };
+std::map<std::uint32_t,CopMarker> g_cop_markers;
+std::optional<bool> radar_flag() {
+  static const auto address=[]()->std::uintptr_t {
+    if (query_game_version()!=kSupportedVersion) return 0;
+    const auto base=reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    // SET_POLICE_RADAR_BLIPS -> BB5170: mov al,[esp+4]; mov [103B718],al; ret.
+    // Read only; all state changes below use the native, never a memory write.
+    std::array<std::uint8_t,10> bytes{}; SIZE_T copied=0;
+    if (!ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(base+0x7B5170),bytes.data(),bytes.size(),&copied) || copied!=bytes.size()) return 0;
+    std::uint32_t target=0; std::memcpy(&target,bytes.data()+5,sizeof(target));
+    if (bytes[0]!=0x8A || bytes[1]!=0x44 || bytes[2]!=0x24 || bytes[3]!=4 || bytes[4]!=0xA2 || bytes[9]!=0xC3 || target!=base+0xC3B718) {
+      log::warn("Police radar: CE flag signature unavailable; leaving native radar untouched"); return 0;
+    }
+    log::info("Police radar: verified CE native visibility lease");
+    return target;
+  }();
+  std::uint8_t value=0; SIZE_T copied=0;
+  if (!address || !ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(address),&value,1,&copied) || copied!=1) return {};
+  return value!=0;
+}
+void remove_marker(CopMarker& m) {
+  if (m.blip && n::DoesBlipExist(m.blip)) n::RemoveBlip(m.blip);
+  m={};
+}
+void clear_markers() {
+  for (auto& [id,m]:g_cop_markers) remove_marker(m);
+  g_cop_markers.clear();
+}
+bool radar_lease(bool want) {
+  if (!want) {
+    if (g_radar_leased) n::invoke(0x14790F9F /* SET_POLICE_RADAR_BLIPS */,g_original_radar);
+    g_radar_leased=false;
+    return false;
+  }
+  if (!g_radar_leased) {
+    const auto previous=radar_flag();
+    if (!previous) return false;
+    g_original_radar=*previous; g_radar_leased=true;
+    log::info("Police radar: using entity-bound host police markers, not client dispatch");
+  }
+  n::invoke(0x14790F9F,false);
+  return true;
+}
 bool coop(std::uint8_t id, net::Session& net) {
   const auto status = net.status();
   return std::any_of(status.players.begin(), status.players.end(), [&](const auto& p) {
@@ -82,12 +136,70 @@ void suppress(bool want) {
 }
 } // namespace
 
-void tick(bool in_session, bool hosting, bool enabled, bool shared_zone, net::Session& net) {
+void register_hooks() {
+  native_hooks::on(0x5C832C1F,"SET_CREATE_RANDOM_COPS",[](const native_hooks::Call& c) {
+    if (g_suppressed) g_old_cops=c.arg<std::uint32_t>(0)!=0;
+  });
+  native_hooks::on(0x619D51D3,"SET_POLICE_IGNORE_PLAYER",[](const native_hooks::Call& c) {
+    if (g_suppressed && g_restore_ignore && c.arg<std::uint32_t>(0)==static_cast<std::uint32_t>(n::GetPlayerId()))
+      g_old_ignore=c.arg<std::uint32_t>(1)!=0;
+  });
+  native_hooks::on(0x14790F9F,"SET_POLICE_RADAR_BLIPS",[](const native_hooks::Call& c) {
+    // Our own native writes are excluded by native_hooks. Preserve the latest
+    // real client-script intent, including missions that deliberately hide cops.
+    if (g_radar_leased) g_original_radar=c.arg<std::uint32_t>(0)!=0;
+  });
+}
+void update_blips(bool active,bool hosting,bool shared_world,const EntitySync& ents,net::Session& net) {
+  const auto now=net::steady_ms();
+  if (active && hosting && (!g_radar_sent_at || now-g_radar_sent_at>=500)) {
+    const auto flag=radar_flag();
+    net.send_game(encode({3,static_cast<std::uint8_t>(g_active && flag.has_value()),
+        static_cast<std::uint8_t>(flag.value_or(false)),serial(),net::kHostId,0}),true);
+    g_radar_sent_at=now;
+  }
+  const auto my_id=net.status().my_id;
+  const bool want=active && !hosting && shared_world && g_active && g_have_state && g_server_enabled &&
+      g_have_radar && g_remote_radar_supported && coop(my_id,net);
+  if (!radar_lease(want)) { clear_markers(); return; }
+  const bool wanted=g_wanted.get(net::kHostId).level || n::StoreWantedLevel(n::GetPlayerId());
+  if (!g_remote_radar || !g_original_radar || !wanted) { clear_markers(); return; }
+  if (g_marker_update && now-g_marker_update<100) return;
+  g_marker_update=now;
+  std::set<std::uint32_t> keep;
+  for (const auto& s:ents.status()) {
+    if (s.type!=EntityType::Ped || !s.police || !s.spawned || !s.health) continue;
+    const auto ped=ents.handle_for_id(s.id);
+    if (!ped || !n::DoesCharExist(ped) || n::IsCharDead(ped)) continue;
+    keep.insert(s.id);
+    auto& marker=g_cop_markers[s.id];
+    if (marker.ped!=ped || !marker.blip || !n::DoesBlipExist(marker.blip)) {
+      remove_marker(marker);
+      marker.ped=ped; marker.blip=n::AddBlipForChar(ped);
+      if (marker.blip) {
+        n::invoke(0x0580462A /* SET_BLIP_AS_FRIENDLY */,marker.blip,false);
+        n::ChangeBlipColour(marker.blip,1);
+        n::ChangeBlipScale(marker.blip,0.75f);
+        n::ChangeBlipDisplay(marker.blip,2);
+        n::invoke(0x2ED90276 /* SET_BLIP_AS_SHORT_RANGE */,marker.blip,true);
+        n::invoke(0x6C9F2330 /* CHANGE_BLIP_NAME_FROM_ASCII */,marker.blip,"Host police");
+      }
+    }
+  }
+  for (auto it=g_cop_markers.begin();it!=g_cop_markers.end();) {
+    if (!keep.contains(it->first)) { remove_marker(it->second); it=g_cop_markers.erase(it); }
+    else ++it;
+  }
+}
+
+void tick(bool in_session, bool hosting, bool enabled, bool /*shared_zone*/, net::Session& net) {
   g_host = hosting;
   g_active = in_session && enabled;
   if (!in_session) {
     suppress(false);
     g_have_state = g_server_enabled = false;
+    g_have_radar=g_remote_radar_supported=false;
+    g_radar_serial=g_radar_sent_at=g_marker_update=0;
     g_host_serial = {};
     g_pending_crime = {};
     g_wanted.clear();
@@ -113,7 +225,10 @@ void tick(bool in_session, bool hosting, bool enabled, bool shared_zone, net::Se
   }
   const auto my_id = net.status().my_id;
   const bool eligible = g_active && coop(my_id, net);
-  suppress(eligible && shared_zone && (!g_have_state || g_server_enabled));
+  // One police authority throughout the shared ambient world. The old130/155m
+  // dispatch gate re-enabled client cops while host cop replicas still existed.
+  // Do not conceal a second active dispatch system behind source-only markers.
+  suppress(eligible && (!g_have_state || g_server_enabled));
   if (!eligible || !g_have_state || my_id >= net::kMaxPlayers) return;
   // Report rises AND natural escape/death reductions. An ordinary server
   // snapshot never writes our native wanted: it may be an echo of older input.
@@ -136,6 +251,12 @@ void on_message(const net::GameMessage& m, bool hosting, net::Session& net) {
     const bool pending = g_pending_crime[m.from];
     g_pending_crime[m.from] = false;
     if (g_wanted.set(m.from, msg->level) || pending) publish(m.from, net);
+    return;
+  }
+  if (msg->report==3) {
+    if (m.from!=net::kHostId || (g_radar_serial && !serial_newer(msg->serial,g_radar_serial))) return;
+    g_radar_serial=msg->serial;
+    g_have_radar=true; g_remote_radar_supported=msg->enabled!=0; g_remote_radar=msg->level!=0;
     return;
   }
   if (m.from != net::kHostId || msg->report == 1 ||

@@ -109,6 +109,10 @@ class Puppet {
   bool moving_aimed_ = false; // the current movement task also aims
   natives::Vector3 last_aim_{};
   float error_m_ = 0;
+  float motor_ratio_ = 1;
+  natives::Vector3 motor_position_{};
+  std::uint32_t motor_time_ = 0;
+  bool motor_history_ = false;
   std::uint32_t snaps_ = 0;
   natives::Vehicle vehicle_ = 0;
   std::int8_t seat_ = -1;

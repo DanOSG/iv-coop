@@ -17,7 +17,7 @@ struct NpcHit {
   std::uint8_t flags = 0;
   std::uint32_t weapon = 0;
   float vx = 0, vy = 0, vz = 0;
-  static constexpr std::uint8_t kVehicle = 1, kFatal = 2, kFire = 4;
+  static constexpr std::uint8_t kVehicle = 1, kFatal = 2, kFire = 4, kObservedDeath = 8;
 };
 inline std::vector<std::uint8_t> encode_npc_hit(const NpcHit& h) {
   net::Writer w;
@@ -32,8 +32,9 @@ inline std::optional<NpcHit> decode_npc_hit(std::span<const std::uint8_t> bytes)
   r.get(type), r.get(sender), r.get(h.entity), r.get(h.serial), r.get(h.epoch), r.get(h.observed_revision);
   r.get(h.amount), r.get(h.flags), r.get(h.weapon), r.get(h.vx), r.get(h.vy), r.get(h.vz);
   if (!r.ok() || r.remaining() || type != kNpcHitMessage || sender >= net::kMaxPlayers || !h.entity || !h.serial ||
-      !h.epoch || (h.flags & ~(NpcHit::kVehicle | NpcHit::kFatal | NpcHit::kFire)) ||
+      !h.epoch || (h.flags & ~(NpcHit::kVehicle | NpcHit::kFatal | NpcHit::kFire | NpcHit::kObservedDeath)) ||
       (!h.amount && !(h.flags & NpcHit::kVehicle)) ||
+      ((h.flags & NpcHit::kObservedDeath) && !(h.flags & NpcHit::kFatal)) ||
       !std::isfinite(h.vx) || !std::isfinite(h.vy) || !std::isfinite(h.vz) ||
       std::fabs(h.vx) > 80 || std::fabs(h.vy) > 80 || std::fabs(h.vz) > 80) return std::nullopt;
   return h;

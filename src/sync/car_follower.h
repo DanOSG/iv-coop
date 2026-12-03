@@ -8,6 +8,7 @@
 
 #include "game/natives.h"
 #include "sync/vehicle_follow_policy.h"
+#include "sync/traffic_playback_policy.h"
 
 namespace ivc::sync {
 
@@ -16,6 +17,8 @@ struct CarPose {
   float qx = 0, qy = 0, qz = 0, qw = 1; // as returned by GET_VEHICLE_QUATERNION
   float vx = 0, vy = 0, vz = 0;        // world velocity, m/s
   float speed = 0;                     // signed forward speed (negative when reversing)
+  float source_steer=0;
+  bool have_source_steer=false;
 };
 
 // Signed forward speed from a velocity and orientation (for poses that don't carry it).
@@ -29,6 +32,9 @@ class CarFollower {
 
   // Game thread, script context. Once per frame while following.
   void drive(natives::Vehicle car, const CarPose& t, std::uint32_t now_ms);
+  void drive_traffic(natives::Vehicle car,const CarPose& sampled,std::uint32_t now_ms);
+  bool traffic_playback() const {return traffic_mode_;}
+  std::uint32_t traffic_rebases() const {return traffic_.rebases;}
   void snap(natives::Vehicle car, const CarPose& t);
   void reset(); // reset measurements (does not write natives)
   void release(natives::Vehicle car); // remove our last steering override ONCE, then reset
@@ -41,6 +47,8 @@ class CarFollower {
  private:
   void drive_physics(natives::Vehicle car, const CarPose& t, float dt,float clock_dt);
 
+  TrafficPlayback traffic_;
+  bool traffic_mode_=false;
   natives::Vector3 last_vel_{};
   natives::Vector3 last_request_{}; // velocity change we asked for last frame (world, m/s)
   bool have_last_ = false;

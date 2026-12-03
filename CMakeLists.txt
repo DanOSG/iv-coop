@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(iv-coop VERSION 0.9.1 LANGUAGES C CXX)
-set(IVCOOP_VERSION_SUFFIX " + DPatch 5" CACHE STRING "Optional label for diagnostic/test builds")
+set(IVCOOP_VERSION_SUFFIX " + DPatch 18" CACHE STRING "Optional label for diagnostic/test builds")
 add_compile_definitions(IVCOOP_VERSION="${PROJECT_VERSION}${IVCOOP_VERSION_SUFFIX}")
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
@@ -94,6 +94,10 @@ if(BUILD_TESTING)
   target_include_directories(vehicle-seats-test PRIVATE src)
   target_compile_options(vehicle-seats-test PRIVATE ${IVCOOP_WARNINGS})
   add_test(NAME vehicle-seat-arbitration COMMAND vehicle-seats-test)
+  add_executable(realtime-policy-test tests/realtime_policy_test.cpp)
+  target_include_directories(realtime-policy-test PRIVATE src)
+  target_compile_options(realtime-policy-test PRIVATE ${IVCOOP_WARNINGS})
+  add_test(NAME realtime-cadence-playout COMMAND realtime-policy-test)
   add_executable(net-session-test tests/net_session_test.cpp)
   target_link_libraries(net-session-test PRIVATE ivc_net)
   target_compile_options(net-session-test PRIVATE ${IVCOOP_WARNINGS})
@@ -129,6 +133,7 @@ add_library(iv-coop SHARED
   src/game/phone.cpp
   src/game/episode.cpp
   src/game/model_swap.cpp
+  src/game/session_pause.cpp
   src/core/log_export.cpp
   src/net/steam.cpp
   src/net/steam_relay.cpp

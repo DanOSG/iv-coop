@@ -49,15 +49,7 @@ void add(Op op, std::uint32_t a, std::uint32_t b = 0) { g_out.push_back({op, a, 
 
 void register_hooks() {
   using native_hooks::on;
-  on(kGiveWeapon, "GIVE_WEAPON_TO_CHAR", [](const Call& c) {
-    if (from_story(c) && on_my_ped(c)) add(OpGive, c.arg<std::uint32_t>(1), c.arg<std::uint32_t>(2));
-  });
-  on(kRemoveWeapon, "REMOVE_WEAPON_FROM_CHAR", [](const Call& c) {
-    if (from_story(c) && on_my_ped(c)) add(OpRemove, c.arg<std::uint32_t>(1));
-  });
-  on(kRemoveAllWeapons, "REMOVE_ALL_CHAR_WEAPONS", [](const Call& c) {
-    if (from_story(c) && on_my_ped(c)) add(OpRemoveAll, 0);
-  });
+  // Personal inventory is LOCAL. Story weapon grants/removals are not mirrored.
   on(kAddArmour, "ADD_ARMOUR_TO_CHAR", [](const Call& c) {
     if (from_story(c) && on_my_ped(c)) add(OpArmour, c.arg<std::uint32_t>(1));
   });
@@ -88,9 +80,7 @@ DWORD g_stable_since = 0;
 
 void apply(const Pending& p, n::Ped me) {
   switch (p.op) {
-    case OpGive: n::invoke(kGiveWeapon, me, p.a, p.b, 0); break;
-    case OpRemove: n::invoke(kRemoveWeapon, me, p.a); break;
-    case OpRemoveAll: n::invoke(kRemoveAllWeapons, me); break;
+    case OpGive: case OpRemove: case OpRemoveAll: return; // never change another player's inventory
     case OpArmour: n::invoke(kAddArmour, me, p.a); break;
     case OpVest: n::invoke(kSetVest, me, p.a != 0); break;
     case OpHealth: n::invoke(kSetHealth, me, p.a); break;
@@ -138,6 +128,7 @@ void on_message(const net::GameMessage& m) {
   std::uint8_t type, sender, op;
   std::uint32_t a, b;
   if (!r.get(type) || !r.get(sender) || !r.get(op) || !r.get(a) || !r.get(b) || op > OpNoCrouch) return;
+  if (op<=OpRemoveAll) return; // discard legacy inventory ops, including replay
   if (g_in.size() < 64) g_in.push_back({static_cast<Op>(op), a, b}); // applied by tick once our character is settled
 }
 

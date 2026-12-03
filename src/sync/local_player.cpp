@@ -86,6 +86,7 @@ std::optional<PlayerState> capture_local(std::uint32_t now_ms) {
   if (downed::local_downed()) s.flags |= PlayerState::kDowned; // logical session state, not a player-index native
   if (n::invoke<bool>(0x3E251ADE, me)) s.flags |= PlayerState::kRagdoll; // IS_PED_RAGDOLL
   if (n::invoke<bool>(0x358E21C5, me)) s.flags |= PlayerState::kOnFire;  // IS_CHAR_ON_FIRE
+  if (!s.in_vehicle && n::invoke<bool>(0x495D6021 /* IS_CHAR_DUCKING */,me)) s.flags |= PlayerState::kDucking;
   s.wanted = static_cast<std::uint8_t>(std::min<std::uint32_t>(n::StoreWantedLevel(player), 6));
   for (std::uint32_t c = 0; c < n::kPedComponents; ++c) {
     s.drawable[c] = static_cast<std::uint8_t>(n::GetCharDrawableVariation(me, c));

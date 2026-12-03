@@ -20,6 +20,7 @@ float forward_speed(const CarPose& p) {
 }
 
 void CarFollower::reset() {
+  traffic_={};traffic_mode_=false;
   have_last_ = false;
   have_yaw_ = false;
   blocked_s_ = 0;
@@ -42,7 +43,26 @@ void CarFollower::snap(n::Vehicle car, const CarPose& t) {
   ++snaps;
 }
 
+void CarFollower::drive_traffic(n::Vehicle car,const CarPose& t,std::uint32_t now_ms) {
+  FollowRotation q{t.qx,t.qy,t.qz,t.qw};
+  if (!normalize_rotation(q)) return;
+  if (!traffic_mode_) {release(car);traffic_mode_=true;}
+  const auto p=traffic_.advance({t.x,t.y,t.z},std::hypot(t.vx,t.vy,t.vz),now_ms);
+  if (!p) return;
+  const auto cur=n::GetCarCoordinates(car);
+  error_m=std::hypot(t.x-cur.x,t.y-cur.y);
+  // Do not disable collision or run another ambient driving task on this peer.
+  // World damage is measured before playback; the sim owner supplies trajectory.
+  if (std::hypot((*p)[0]-cur.x,(*p)[1]-cur.y,(*p)[2]-cur.z)>0.002f)
+    n::SetCarCoordinatesNoOffset(car,{(*p)[0],(*p)[1],(*p)[2]});
+  n::SetVehicleQuaternion(car,{q[0],q[1],q[2],q[3]});
+  CarPose normalized=t;normalized.qx=q[0];normalized.qy=q[1];normalized.qz=q[2];normalized.qw=q[3];
+  n::SetCarForwardSpeed(car,forward_speed(normalized));
+  steer_=t.have_source_steer ? t.source_steer : 0;
+}
+
 void CarFollower::drive(n::Vehicle car, const CarPose& t, std::uint32_t now_ms) {
+  if (traffic_mode_) release(car);
   auto q=FollowRotation{t.qx,t.qy,t.qz,t.qw};
   if (!normalize_rotation(q) || !std::isfinite(t.x) || !std::isfinite(t.y) || !std::isfinite(t.z) ||
       !std::isfinite(t.vx) || !std::isfinite(t.vy) || !std::isfinite(t.vz) || !std::isfinite(t.speed)) {
@@ -84,9 +104,20 @@ void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt,float
   const n::Vector3 vel = n::GetCarSpeedVector(car);
   if (!std::isfinite(vel.x) || !std::isfinite(vel.y) || !std::isfinite(vel.z)) { release(car); return; }
 
+  const auto native_q=n::GetVehicleQuaternion(car);
+  FollowRotation current_q{native_q.x,native_q.y,native_q.z,native_q.w};
+  if (normalize_rotation(current_q)) {
+    const float dot=current_q[0]*t.qx+current_q[1]*t.qy+current_q[2]*t.qz+current_q[3]*t.qw;
+    if (follower_at_rest(error_m,t.z-cur.z,std::hypot(t.vx,t.vy,t.vz),std::hypot(vel.x,vel.y,vel.z),dot)) {
+      have_last_=have_yaw_=false;blocked_s_=0;
+      if (steering_.release()) n::SetVehicleSteerBias(car,0.0f);
+      return; // don't wake a parked car with zero impulses/equal rotation every frame
+    }
+  }
+
   // Learn the gain from last frame's request (horizontal, only when the request was big
   // enough to measure over noise from friction, collisions and the engine).
-  if (have_last_) {
+  if (have_last_ && blocked_s_ <= 0.75f) {
     const float rx = last_request_.x, ry = last_request_.y;
     const float req2 = rx * rx + ry * ry;
     if (req2 > 0.01f) { // requests are per-frame sized (<= 2 g * dt), so a low floor
@@ -95,10 +126,11 @@ void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt,float
     }
   }
 
-  // Steering: turn the front wheels by the owner's yaw rate (bicycle model) so they point
-  // into curves. (Tight turns still screech, as a real car would.)
+  // Prefer the actual owner's wheel angle, including stationary steering.
+  // Yaw-rate inference remains only a fail-closed fallback without CE inputs.
   const float yaw = std::atan2(2.0f * (t.qw * t.qz + t.qx * t.qy), 1.0f - 2.0f * (t.qy * t.qy + t.qz * t.qz));
-  if (have_yaw_) {
+  if (t.have_source_steer) steer_=t.source_steer;
+  else if (have_yaw_) {
     float dyaw = yaw - last_target_yaw_;
     if (dyaw > std::numbers::pi_v<float>) dyaw -= 2 * std::numbers::pi_v<float>;
     if (dyaw < -std::numbers::pi_v<float>) dyaw += 2 * std::numbers::pi_v<float>;
@@ -110,7 +142,7 @@ void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt,float
   }
   have_yaw_ = true;
   last_target_yaw_ = yaw;
-  n::SetVehicleSteerBias(car, steer_);
+  n::SetVehicleSteerBias(car,t.have_source_steer ? 0.0f : steer_); // actual angle is applied after seat binding
   steering_.mark();
 
   // Horizontal only: gravity and suspension keep the car on the road; height mismatches
@@ -125,19 +157,20 @@ void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt,float
   const float dv_scale = dv > max_dv ? max_dv / dv : 1.0f;
   const n::Vector3 want{dvx * dv_scale, dvy * dv_scale, 0.0f};
 
-  // Blocked: well off track and not moving toward it (pinned against a wall, or stuck
-  // under traffic). Keep pushing and the solver lets us creep through the geometry; so
-  // stop pushing, sit there like a stuck car would, and let the snap catch up.
+  // Blocked: back off against walls/traffic, but don't latch zero-force forever.
+  // Brief bounded retries let an unblocked car move again without requiring a
+  //10m teleport; no forced orientation during those contact-recovery probes.
   constexpr float kBlockedErr = 3.0f, kBlockedAfter = 0.75f;
   const float err = std::hypot(ex, ey);
   const float toward = err > 0.01f ? (vel.x * ex + vel.y * ey) / err : 0.0f;
   if (err > kBlockedErr && toward < 1.5f)
     blocked_s_ += clock_dt;
   else
-    blocked_s_ = std::max(0.0f, blocked_s_ - 2 * clock_dt);
-  if (blocked_s_ > kBlockedAfter) {
-    have_last_ = false;
-    return; // no force, no rotation: let the contact hold
+    blocked_s_ = 0; // positive progress clears the latch immediately
+  const bool contact_recovery = blocked_s_ > kBlockedAfter;
+  if (contact_recovery) {
+    have_last_ = false; // never calibrate the force gain against a collision
+    if (!blocked_retry_allowed(blocked_s_)) return;
   }
 
   const float g = std::max(gain_, 0.005f);
@@ -146,10 +179,10 @@ void CarFollower::drive_physics(n::Vehicle car, const CarPose& t, float dt,float
   last_request_ = want;
   have_last_ = true;
 
+  if (contact_recovery) return; // bounded push only; don't rotate through an obstacle
   // Short-arc SLERP with time-scaled damping, not a fraction per rendered frame.
   // No per-frame forward-speed setter: it fights lateral/vertical suspension motion.
-  const auto q=n::GetVehicleQuaternion(car);
-  if (const auto out=follow_rotation({q.x,q.y,q.z,q.w},{t.qx,t.qy,t.qz,t.qw},clock_dt))
+  if (const auto out=follow_rotation(current_q,{t.qx,t.qy,t.qz,t.qw},clock_dt))
     n::SetVehicleQuaternion(car,{(*out)[0],(*out)[1],(*out)[2],(*out)[3]});
 }
 

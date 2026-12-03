@@ -6,7 +6,12 @@
 
 #include "core/log.h"
 #include "game/vehicle_engine.h"
+#include "game/population_pool.h"
+#include "game/weapon_probe.h"
+#include "sync/streaming_policy.h"
 #include "sync/police_sync.h"
+#include "sync/police_vehicle_native.h"
+#include "sync/vehicle_props.h"
 #include "sync/local_player.h"
 
 namespace ivc::sync {
@@ -84,7 +89,7 @@ std::optional<std::uint32_t> EntitySync::host_register(n::Handle handle, EntityT
     std::uint32_t ped_type = 0;
     n::invoke(0x18F477E1 /* GET_PED_TYPE */, handle, &ped_type);
     e.police = ped_type == 6;
-  }
+  } else if (type==EntityType::Vehicle) e.police=police_road_vehicle(handle,model);
   e.last = read_local(e, net::steady_ms());
   e.logical_health = e.last.health;
   if (type == EntityType::Ped && ambient && !pinned && e.logical_health) {
@@ -94,10 +99,9 @@ std::optional<std::uint32_t> EntitySync::host_register(n::Handle handle, EntityT
     n::SetCharMaxHealth(handle, kPedBuffer);
     n::SetCharHealth(handle, kPedBuffer);
   }
-  // Pin ambient handles against the engine's local population garbage collector;
-  // host_release returns them to population ownership on leaving the shared zone.
-  if (ambient && type == EntityType::Vehicle) n::invoke(0x210A33B2 /* SET_CAR_AS_MISSION_CAR */, handle);
-  if (ambient && type == EntityType::Ped) n::invoke(0x60EC0540 /* SET_CHAR_AS_MISSION_CHAR */, handle);
+  // Borrow the ORIGINAL host actor; do not convert ambient AI to script/mission
+  // ownership. Those natives change population accounting and task processing,
+  // and a pin/unpin loop churns IDs/HP. Real human vehicles retain separately.
 
   net.send_game(encode_create(describe(e)), true);
   log::info("Entity {} registered: {} model 0x{:08X} handle {}", id, type_name(type), model,
@@ -113,6 +117,7 @@ EntityCreate EntitySync::describe(const Entity& e) const {
   c.epoch = e.epoch, c.registration_token = e.registration_token, c.origin = e.origin, c.retained = e.retained;
   c.health = e.last.health, c.engine_health = e.last.engine_health, c.colour = e.last.colour, c.siren = e.last.siren;
   c.engine_state = e.last.engine_state, c.engine_rpm = e.last.engine_rpm;
+  c.controls=e.last.controls;
   c.vx = e.last.vx, c.vy = e.last.vy, c.vz = e.last.vz;
   c.script_owned = e.pinned, c.police = e.police;
   c.health_revision = e.health_revision;
@@ -174,12 +179,12 @@ void EntitySync::receive_vehicle_registration(const net::GameMessage& m, net::Se
     return;
   }
   // A proposal must be close to the sender's last authenticated player stream.
-  bool near = false;
+  bool near_player = false;
   for (const auto& p : players_)
-    if (p.id == m.from && std::hypot(c.x - p.pos.x, c.y - p.pos.y, c.z - p.pos.z) < 40.0f) near = true;
+    if (p.id == m.from && std::hypot(c.x - p.pos.x, c.y - p.pos.y, c.z - p.pos.z) < 40.0f) near_player = true;
   std::size_t count = 0;
   for (const auto& [id, e] : ents_) count += e.origin == m.from && e.retained;
-  if (!near || count >= 32 || ents_.size() >= 512 || registered_tokens_.size() >= 2048) return;
+  if (!near_player || count >= 32 || ents_.size() >= 512 || registered_tokens_.size() >= 2048) return;
   const std::uint32_t id = next_id_++ & (kPreciseBit - 1);
   EntityCreate accepted = c;
   accepted.id = id, accepted.origin = m.from, accepted.sim_owner = m.from;
@@ -200,11 +205,25 @@ bool EntitySync::retained_vehicle(std::uint32_t id) const {
   return it != ents_.end() && it->second.type == EntityType::Vehicle && it->second.retained;
 }
 
+bool EntitySync::vehicle_registration_pending(n::Vehicle car) const {
+  for (const auto& [token, p] : pending_vehicles_)
+    if (p.handle == car && car && n::DoesVehicleExist(car) && n::GetCarModel(car) == p.model) return true;
+  return false;
+}
+
 std::optional<std::uint8_t> EntitySync::owner_of(std::uint32_t id) const {
   const auto it = ents_.find(id);
   return it == ents_.end() ? std::nullopt : std::optional{it->second.sim_owner};
 }
 
+std::optional<std::uint32_t> EntitySync::vehicle_epoch(std::uint32_t id) const {
+  const auto it=ents_.find(id);
+  return it==ents_.end() || it->second.type!=EntityType::Vehicle ? std::nullopt : std::optional{it->second.epoch};
+}
+std::optional<std::uint32_t> EntitySync::vehicle_pose_time(std::uint32_t id) const {
+  const auto it=ents_.find(id);
+  return it==ents_.end() || it->second.type!=EntityType::Vehicle || !it->second.have_posed_time ? std::nullopt : std::optional{it->second.posed_time};
+}
 void EntitySync::host_retain_vehicle(std::uint32_t id) {
   if (auto it = ents_.find(id); it != ents_.end() && it->second.type == EntityType::Vehicle) {
     it->second.retained = true;
@@ -244,6 +263,7 @@ n::Handle EntitySync::host_release(std::uint32_t id, net::Session& net) {
   net.send_game(encode_delete(id), true);
   if (h && !e.live) make_live(e); // the sim owner's copies go away; ours takes over from the last pose
   restore_native_health(e);
+  if (e.driver) e.driver->despawn();
   e.driver.reset();
   ents_.erase(it);
   return h;
@@ -321,6 +341,8 @@ void EntitySync::set_attached(std::uint32_t id, bool attached) {
 
 void EntitySync::on_player_left(std::uint8_t player) {
   hit_serials_.forget(player);
+  vehicle_hit_serials_.forget(player);
+  if (player<net::kMaxPlayers) for (auto& [id,e]:ents_) e.hit_acknowledged[player]=0;
   // Their entities keep their last pose; evaluate_ownership() reassigns them on the next
   // pass because the owner is no longer among the players.
   for (auto it = registered_tokens_.begin(); it != registered_tokens_.end();)
@@ -337,14 +359,17 @@ void EntitySync::apply_create(const EntityCreate& c, std::uint8_t my_id) {
   if (!inserted && (e.type != c.type || e.model != c.model)) return;
   e.retained = e.retained || c.retained != 0;
   e.pinned = e.pinned || c.script_owned != 0;
-  e.police = c.police != 0;
+  e.police = c.police != 0 || (c.type==EntityType::Vehicle && police_vehicle::stock_model(c.model));
   if (inserted || c.epoch > e.epoch) {
     e.last.id = c.id, e.last.x = c.x, e.last.y = c.y, e.last.z = c.z;
     e.last.qx = c.qx, e.last.qy = c.qy, e.last.qz = c.qz, e.last.qw = c.qw;
     e.last.health = c.health, e.last.engine_health = c.engine_health, e.last.colour = c.colour, e.last.siren = c.siren;
     e.last.engine_state = c.engine_state, e.last.engine_rpm = c.engine_rpm;
+    e.last.controls=c.controls;
     e.health_revision = e.last.health_revision = c.health_revision;
     e.logical_health = c.health;
+    e.npc_health.reset(c.health,c.health_revision);
+    e.local_death_reported=false;
     e.last.epoch = c.epoch;
     e.last.vx = c.vx, e.last.vy = c.vy, e.last.vz = c.vz;
   }
@@ -374,6 +399,22 @@ void EntitySync::apply_create(const EntityCreate& c, std::uint8_t my_id) {
 }
 
 void EntitySync::on_message(const net::GameMessage& m, std::uint8_t my_id, bool hosting, net::Session& net) {
+  if (!m.data.empty() && m.data[0]==kNpcHealthMessage) {
+    if (hosting || m.from!=net::kHostId || my_id>=net::kMaxPlayers) return;
+    const auto h=decode_npc_health(m.data);
+    if (!h) return;
+    const auto it=ents_.find(h->entity);
+    if (it==ents_.end() || it->second.type!=EntityType::Ped || h->epoch!=it->second.epoch) return;
+    auto& e=it->second;
+    e.npc_health.acknowledge(h->health,h->revision,h->acknowledged[my_id]);
+    if (h->revision==e.health_revision || serial_newer(h->revision,e.health_revision)) {
+      e.health_revision=e.last.health_revision=h->revision;
+      e.last.health=h->health;
+    }
+    log::info("NPC health entity {}: HP {}, revision {}, ack {}, pending {}",e.id,h->health,h->revision,
+              h->acknowledged[my_id],e.npc_health.pending_count());
+    return;
+  }
   if (!m.data.empty() && m.data[0] == kNpcHitMessage) {
     if (hosting) receive_npc_hit(m, net);
     return;
@@ -416,6 +457,7 @@ void EntitySync::on_message(const net::GameMessage& m, std::uint8_t my_id, bool 
           }
           e.received_state = true;
           e.health_revision = state.health_revision;
+          if (e.type==EntityType::Ped) e.npc_health.snapshot(state.health,state.health_revision);
           e.interp.push(state, m.arrival_ms);
           e.last = state;
         }
@@ -429,9 +471,11 @@ void EntitySync::on_message(const net::GameMessage& m, std::uint8_t my_id, bool 
 void EntitySync::set_owner(Entity& e, std::uint8_t owner, std::uint8_t my_id, std::uint32_t epoch) {
   if (epoch <= e.epoch) return;
   log::info("Entity {}: sim owner #{} -> #{}, epoch {} -> {}", e.id, e.sim_owner, owner, e.epoch, epoch);
+  e.previous_epoch=e.epoch;e.handoff_ms=net::steady_ms();
   e.sim_owner = owner, e.epoch = epoch;
   e.last.epoch = epoch;
   e.last_send_ms = 0, e.seq = 0;
+  e.send_clock.reset();e.pose_clock.reset();e.controls_due=false;
   e.received_state = false;
   ++e.migrations;
   e.interp.clear(); // new owner, new timeline
@@ -449,6 +493,12 @@ void EntitySync::evaluate_ownership(const std::vector<PlayerPos>& players, std::
     // EMPTY retained cars may use the nearby peer's physics: the host may be
     // kilometres away, with no collision/road streaming loaded at their position.
     if (e.type == EntityType::Vehicle) {
+      // Classification can change when a cop takes an unmarked/modded road car.
+      // This pass is already throttled; don't add driver scans every game frame.
+      if (!e.police && exists(e.type,e.handle) && police_road_vehicle(e.handle,e.model)) {
+        e.police=true;
+        net.send_game(encode_create(describe(e)),true); // metadata update, SAME ID/epoch
+      }
       if (const auto driver = vehicle_driver ? vehicle_driver(id) : std::nullopt) {
         host_vehicle_owner(id, *driver, net);
         continue;
@@ -503,26 +553,49 @@ void EntitySync::evaluate_ownership(const std::vector<PlayerPos>& players, std::
 // ---------------------------------------------------------------- local copies
 
 bool EntitySync::ensure_spawned(Entity& e, std::uint8_t my_id) {
+  // Host population is gameplay, not disposable debug scenery: always spawn it.
   if (exists(e.type, e.handle)) return true;
   if (e.handle) {
     log::warn("Entity {}: local copy {} vanished; respawning", e.id, e.handle);
     e.handle = 0;
   }
+  e.forced_render=e.far_visual=false; // a replacement handle inherits no native lease
   n::RequestModel(e.model);
   if (!n::HasModelLoaded(e.model)) return false;
+  if (is_ambient(e.id) && !e.pinned && !e.retained) {
+    if (!background_spawn_budget_) return false;
+  }
+  const bool ordinary=is_ambient(e.id) && !e.pinned && !e.retained && !(vehicle_in_use && vehicle_in_use(e.id));
+  if (e.type==EntityType::Vehicle && !streaming::spawn_slots(car_spawn_slots_,ordinary)) return false;
+  if (e.type==EntityType::Ped && !streaming::spawn_slots(ped_spawn_slots_,ordinary)) return false;
+  if (ordinary) --background_spawn_budget_;
   const n::Vector3 at{e.last.x, e.last.y, e.last.z};
   e.handle = e.type == EntityType::Ped       ? n::CreateChar(e.police ? 6 : n::kPedTypeCivMale, e.model, at)
              : e.type == EntityType::Vehicle ? n::CreateCar(e.model, at)
                                              : n::CreateObjectNoOffset(e.model, at);
   n::MarkModelAsNoLongerNeeded(e.model);
   if (!e.handle) return false;
-  if (e.type == EntityType::Vehicle) n::SetVehicleQuaternion(e.handle, {e.last.qx, e.last.qy, e.last.qz, e.last.qw});
+  if (e.type==EntityType::Vehicle) --car_spawn_slots_;
+  if (e.type==EntityType::Ped) --ped_spawn_slots_;
+  if (e.type == EntityType::Vehicle) {
+    n::SetVehicleQuaternion(e.handle,{e.last.qx,e.last.qy,e.last.qz,e.last.qw});
+    n::ChangeCarColour(e.handle,e.last.colour[0],e.last.colour[1]);
+    n::SetExtraCarColours(e.handle,e.last.colour[2],e.last.colour[3]);
+    e.posed_siren.reset();
+  }
   else if (e.type == EntityType::Object) n::SetObjectQuaternion(e.handle, {e.last.qx, e.last.qy, e.last.qz, e.last.qw});
   else n::SetCharHeading(e.handle, e.last.heading());
   if (e.sim_owner == my_id)
     make_live(e);
-  else
+  else {
     make_follower(e);
+    if (e.type == EntityType::Vehicle && !locally_driven(e.handle)) {
+      // A newly streamed moving car must not start at rest and chase its owner
+      // from zero velocity. Seed once, never overwrite a local human's driving.
+      const auto& s = e.last;
+      n::SetCarForwardSpeed(e.handle, forward_speed(CarPose{s.x,s.y,s.z,s.qx,s.qy,s.qz,s.qw,s.vx,s.vy,s.vz,0}));
+    }
+  }
   log::info("Entity {}: local copy spawned (handle {}), {}", e.id, e.handle, e.live ? "live" : "follower");
   return true;
 }
@@ -600,7 +673,15 @@ bool EntitySync::prepare_player_seat(std::uint32_t vehicle, std::int8_t seat, n:
 }
 
 void EntitySync::make_live(Entity& e) {
+  e.colour_read_handle=0;
+  if (e.type==EntityType::Vehicle) {
+    vehicle_engine::release_controls(e.handle);
+    if (e.forced_render) n::invoke(0x7CDD7B0E /* STOP_VEHICLE_ALWAYS_RENDER */,e.handle);
+    if (e.far_visual) n::FreezeCarPosition(e.handle,false);
+    e.forced_render=e.far_visual=false;
+  }
   e.live = true;
+  if (e.driver) e.driver->despawn();
   e.driver.reset();
   if (e.type == EntityType::Object) return; // the script that made it decides (it may have frozen it)
   // Wake up from the last synced pose, keeping its motion.
@@ -613,7 +694,8 @@ void EntitySync::make_live(Entity& e) {
       n::SetCharCoordinatesNoOffset(e.handle, {s.x, s.y, s.z});
       n::SetCharHeading(e.handle, s.heading());
     }
-    // Real health again (followers sit on a buffer). A dead entity stays dead.
+    // Host-only duplicate-impact buffer; followers already use real logical HP.
+    // A dead entity stays dead.
     e.logical_health = s.health;
     e.buffered_health = is_ambient(e.id) && !e.pinned;
     n::SetCharMaxHealth(e.handle, e.buffered_health ? kPedBuffer : std::max<std::uint32_t>(200, s.health));
@@ -642,6 +724,8 @@ void EntitySync::make_live(Entity& e) {
 }
 
 void EntitySync::make_follower(Entity& e) {
+  e.posed_siren.reset();
+  if (e.type==EntityType::Vehicle) e.far_visual=false;
   e.live = false;
   if (e.type == EntityType::Ped) {
     // A physical ped walking/running to the stream and doing what its owner's copy does.
@@ -649,8 +733,9 @@ void EntitySync::make_follower(Entity& e) {
     n::FreezeCharPosition(e.handle, false);
     n::SetCharCollision(e.handle, true);
     if (!n::IsCharDead(e.handle)) {
-      n::SetCharMaxHealth(e.handle, kPedBuffer);
-      n::SetCharHealth(e.handle, e.last.health ? kPedBuffer : 0);
+      e.ped_shown_health=e.npc_health.shown_health();
+      n::SetCharMaxHealth(e.handle,std::max<std::uint32_t>(200,e.last.health));
+      n::SetCharHealth(e.handle,e.ped_shown_health);
       if (!e.last.health) e.shown_dead = true;
     }
     e.driver = std::make_unique<Puppet>();
@@ -671,6 +756,8 @@ void EntitySync::make_follower(Entity& e) {
     n::SetCarHealth(e.handle, e.last.health);
     n::SetEngineHealth(e.handle, e.last.engine_health);
     vehicle_engine::apply(e.handle, e.last.engine_state);
+    e.have_posed_time=false;
+    e.posed_controls=e.last.controls; e.posed_rpm=e.last.engine_rpm; e.posed_engine_state=e.last.engine_state;
     e.car_shown_health = e.last.health;
     e.car_shown_engine = e.last.engine_health;
     e.car.reset();
@@ -774,10 +861,19 @@ EntityState EntitySync::read_local(Entity& e, std::uint32_t now_ms) {
     s.qx = q.x, s.qy = q.y, s.qz = q.z, s.qw = q.w;
     s.health = static_cast<std::uint16_t>(std::min<std::uint32_t>(n::GetCarHealth(e.handle), 0xFFFF));
     s.engine_health = n::GetEngineHealth(e.handle);
+    if (s.health!=e.last.health || std::fabs(s.engine_health-e.last.engine_health)>0.5f)
+      vehicle_props::notify_changed(e.handle);
     const auto engine = vehicle_engine::read(e.handle);
     s.engine_state = engine.state, s.engine_rpm = engine.rpm;
-    n::GetCarColours(e.handle, s.colour[0], s.colour[1]);
-    n::GetExtraCarColours(e.handle, s.colour[2], s.colour[3]);
+    s.controls=engine.controls;
+    // Initial spawn metadata only. Subsequent colour changes belong to the
+    // reliable property channel, not every motion capture/playback tick.
+    s.colour=e.last.colour;
+    if (e.colour_read_handle!=e.handle) {
+      n::GetCarColours(e.handle,s.colour[0],s.colour[1]);
+      n::GetExtraCarColours(e.handle,s.colour[2],s.colour[3]);
+      e.colour_read_handle=e.handle;
+    }
     s.siren = n::IsCarSirenOn(e.handle);
   }
   return s;
@@ -818,7 +914,9 @@ void EntitySync::pose_follower(Entity& e, const EntityState& s, std::uint32_t no
       n::invoke(0x07C76803 /* SET_CHAR_VELOCITY */, e.handle,
           s.vx + std::clamp(dx * 3.0f, -2.0f, 2.0f), s.vy + std::clamp(dy * 3.0f, -2.0f, 2.0f), s.vz);
     };
-    if (e.last.health == 0 || s.health == 0) { // reliable latest HP wins over interpolation delay
+    if (e.local_death_reported && e.npc_health.pending()) return; // keep the locally observed death until reliable host ack
+    const auto visible_hp=e.npc_health.shown_health();
+    if (!visible_hp) { // never kill a living actor from an older interpolated pose
       if (!e.shown_dead) {
         if (e.driver) e.driver->unlock_ragdoll(); // a death falls like one
         n::SetCharHealth(e.handle, 0);
@@ -834,7 +932,12 @@ void EntitySync::pose_follower(Entity& e, const EntityState& s, std::uint32_t no
     // The stream as a player state: the partner-copy driver does the rest.
     PlayerState p;
     p.x = s.x, p.y = s.y, p.z = s.z, p.vx = s.vx, p.vy = s.vy, p.vz = s.vz, p.heading = s.heading();
-    p.weapon = s.weapon, p.shots = s.shots, p.health = s.health;
+    // A pose from before the hit/repair must not reanimate or kill the copy.
+    if(e.shown_dead && !e.npc_health.pending()) {
+      e.shown_dead=e.local_death_reported=false;
+      if(n::IsCharDead(e.handle)) {destroy_copy(e);return;} // same ID, bounded factory
+    }
+    p.weapon = s.weapon, p.shots = s.shots, p.health = visible_hp;
     if (s.flags & EntityState::kShooting) p.flags |= PlayerState::kAiming;
     if (s.flags & EntityState::kRagdoll) p.flags |= PlayerState::kRagdoll;
     if (s.flags & EntityState::kOnFire) p.flags |= PlayerState::kOnFire;
@@ -865,10 +968,21 @@ void EntitySync::pose_follower(Entity& e, const EntityState& s, std::uint32_t no
       e.car.release(e.handle);
       return;
     }
+    e.posed_time=s.time_ms; e.have_posed_time=true;
+    e.posed_controls=s.controls; e.posed_rpm=s.engine_rpm; e.posed_engine_state=s.engine_state;
     CarPose t{s.x, s.y, s.z, s.qx, s.qy, s.qz, s.qw, s.vx, s.vy, s.vz, 0.0f};
+    t.source_steer=s.controls.steer; t.have_source_steer=s.controls.available();
     t.speed = forward_speed(t);
     e.car.force_type = vehicle_force_type;
-    if (vehicle_physics_follow) {
+    if (e.far_visual) {
+      e.car.release(e.handle);
+      n::SetCarCoordinatesNoOffset(e.handle,{s.x,s.y,s.z});
+      n::SetVehicleQuaternion(e.handle,{s.qx,s.qy,s.qz,s.qw});
+    } else if (!vehicle_driver || !vehicle_driver(e.id)) {
+      // NPC/empty cars replay the authoritative interpolated trajectory. Do not
+      // ask a second native AI/force simulation to chase it until a 10m snap.
+      e.car.drive_traffic(e.handle,t,now_ms);
+    } else if (vehicle_physics_follow) {
       e.car.drive(e.handle, t, now_ms);
     } else {
       e.car.release(e.handle);
@@ -878,15 +992,24 @@ void EntitySync::pose_follower(Entity& e, const EntityState& s, std::uint32_t no
     }
     // Health is applied by collect_hits AFTER measuring local damage. Applying it
     // here first would erase this frame's collision/bullet damage before reporting.
-    n::ChangeCarColour(e.handle, s.colour[0], s.colour[1]);
-    n::SetExtraCarColours(e.handle, s.colour[2], s.colour[3]);
-    n::SwitchCarSiren(e.handle, s.siren != 0);
-    vehicle_engine::apply(e.handle, s.engine_state);
+    // Appearance has its own reliable dirty channel. Never inspect/reapply
+    // colours while sampling motion (initial colours are applied in the factory).
+    const bool siren=s.siren!=0;
+    if (!e.posed_siren || *e.posed_siren!=siren) {
+      n::SwitchCarSiren(e.handle,siren);e.posed_siren=siren;
+    }
+    // Ignition/controls are reconciled once in the late pass after seat binding.
   }
 }
 
 void EntitySync::destroy_copy(Entity& e) {
-  if (e.type==EntityType::Vehicle) e.car.release(e.handle);
+  if (e.type==EntityType::Vehicle) {
+    vehicle_engine::release_controls(e.handle);
+    e.car.release(e.handle);
+    if (e.forced_render && exists(e.type,e.handle)) n::invoke(0x7CDD7B0E,e.handle);
+    e.forced_render=e.far_visual=false;
+  }
+  if (e.driver) e.driver->despawn();
   e.driver.reset();
   if (exists(e.type, e.handle)) {
     if (e.type == EntityType::Ped)
@@ -906,6 +1029,12 @@ void EntitySync::destroy_copy(Entity& e) {
 void EntitySync::tick(std::uint32_t now_ms, std::uint8_t my_id, bool hosting, const std::vector<PlayerPos>& players,
                       net::Session& net) {
   players_ = players;
+  const auto elapsed=last_tick_ms_ ? now_ms-last_tick_ms_ : 16u;
+  last_tick_ms_=now_ms;
+  car_spawn_slots_=population::free_slots(population::Kind::Vehicle).value_or(0);
+  ped_spawn_slots_=population::free_slots(population::Kind::Ped).value_or(0);
+  render_slots_=hosting ? 0 : population::free_slots(population::Kind::RenderNode).value_or(0);
+  background_spawn_budget_ = hosting ? 4096 : 8;
   for (auto it = pending_vehicles_.begin(); it != pending_vehicles_.end();)
     if (!n::DoesVehicleExist(it->second.handle) || n::GetCarModel(it->second.handle) != it->second.model)
       it = pending_vehicles_.erase(it);
@@ -923,12 +1052,16 @@ void EntitySync::tick(std::uint32_t now_ms, std::uint8_t my_id, bool hosting, co
       Entity& e = it->second;
       if (e.retained) {
         const bool used = vehicle_in_use && vehicle_in_use(e.id);
-        bool near = false;
-        for (const auto& p : players) near = near || dist(e.last, p.pos) < 150.0f;
-        if (used || near) e.last_use_ms = now_ms;
+        bool near_player = false;
+        for (const auto& p : players) near_player = near_player || dist(e.last, p.pos) < 150.0f;
+        if (used || near_player) e.last_use_ms = now_ms;
         if (!e.last_use_ms) e.last_use_ms = now_ms;
       }
-      const bool script_gone = e.pinned && e.handle && !exists(e.type, e.handle);
+      // Distant ordinary traffic follows HOST lifetime, not a respawn loop when
+      // its native population GC removes it. Never retire a human-used copy.
+      const bool host_population=is_ambient(e.id) && !e.retained && e.sim_owner==my_id && e.live &&
+          !(vehicle_in_use && vehicle_in_use(e.id));
+      const bool script_gone = (e.pinned || host_population) && e.handle && !exists(e.type,e.handle);
       const bool abandoned = e.retained && !e.pinned && now_ms - e.last_use_ms > 120000;
       if (script_gone || abandoned) {
         log::info("DPatch: deleting entity {} ({})", it->first, script_gone ? "script removed it" : "unused and distant for 120s");
@@ -942,10 +1075,96 @@ void EntitySync::tick(std::uint32_t now_ms, std::uint8_t my_id, bool hosting, co
     }
   }
 
-  const std::uint32_t interval = 1000 / std::max<std::uint32_t>(send_hz, 1);
-  const std::uint32_t ambient_interval = 1000 / std::max<std::uint32_t>(ambient_send_hz, 1);
-  for (auto& [id, e] : ents_) {
-    if (!ensure_spawned(e, my_id)) continue;
+  const auto native_me=hosting ? 0 : n::GetPlayerChar(n::GetPlayerId());
+  const auto local_ped=player_ped ? player_ped(my_id) : 0;
+  struct Work { Entity* entity; float local_m,recipient_m; bool important,police_priority; };
+  std::vector<Work> work;
+  for (auto& [id,e]:ents_) {
+    float local_m=1e9f,recipient_m=1e9f;
+    for (const auto& p:players) {
+      const auto d=dist(e.last,p.pos);
+      if (p.id==my_id) local_m=std::min(local_m,d);
+      else recipient_m=std::min(recipient_m,d);
+    }
+    bool important=e.pinned || e.retained || !is_ambient(id) || (vehicle_in_use && vehicle_in_use(id));
+    if (e.type==EntityType::Ped && e.last.vehicle) {
+      const auto car=ents_.find(e.last.vehicle);
+      important=important || (car!=ents_.end() && (car->second.retained || car->second.pinned ||
+          (vehicle_in_use && vehicle_in_use(car->first))));
+    }
+    const auto relevant_m=e.sim_owner==my_id ? recipient_m : local_m;
+    e.police_priority=e.type==EntityType::Vehicle && police_vehicle::priority(e.police,e.last.siren!=0,
+        e.last.vx,e.last.vy,e.last.vz,relevant_m,e.police_priority);
+    e.interp.interpolate=e.type==EntityType::Vehicle && e.police ? &EntityState::lerp_police_vehicle : nullptr;
+    work.push_back({&e,local_m,recipient_m,important,e.police_priority});
+  }
+  // All parent priorities are computed before assigning crew priority, so entity
+  // ID/map ordering cannot put seated cops on a different streaming tier.
+  for (auto& item:work) {
+    const auto& e=*item.entity;
+    if (e.type!=EntityType::Ped || !e.last.vehicle) continue;
+    const auto parent=ents_.find(e.last.vehicle);
+    if (parent!=ents_.end() && parent->second.type==EntityType::Vehicle)
+      item.police_priority=parent->second.police_priority;
+  }
+  std::stable_sort(work.begin(),work.end(),[](const auto& a,const auto& b){
+    if (a.important!=b.important) return a.important>b.important;
+    if (a.police_priority!=b.police_priority) return a.police_priority>b.police_priority;
+    return a.local_m<b.local_m;
+  });
+  unsigned spawned_this_tick=0;
+  for (const auto& item:work) {
+    Entity& e=*item.entity;
+    e.controls_due=false;
+    const auto id=e.id;
+    if (!hosting && e.type==EntityType::Vehicle && vehicle_in_use && vehicle_in_use(id)) e.retained=true;
+    const bool needs_spawn=!exists(e.type,e.handle);
+    if (needs_spawn && spawned_this_tick>=4) continue; // priority-sorted factories, no join-frame burst
+    if (!ensure_spawned(e,my_id)) continue;
+    if (needs_spawn) ++spawned_this_tick;
+    const bool local_driver=e.type==EntityType::Vehicle && locally_driven(e.handle);
+    const bool important=item.important || local_driver;
+    const bool ordinary=is_ambient(id) && !important;
+    const bool realtime=e.type==EntityType::Vehicle || (e.type==EntityType::Ped && e.police) || item.police_priority;
+    const auto tier_m=e.sim_owner==my_id ? item.recipient_m : item.local_m;
+    const auto base_rate=realtime ? realtime_send_hz : (is_ambient(id) && !e.retained ? ambient_send_hz : send_hz);
+    const auto rate=ordinary ? streaming::rate(tier_m,item.police_priority || e.police,base_rate) : base_rate;
+    if (!is_precise(id)) {
+      const auto base_delay=realtime ? realtime_interp_ms : interp_delay_ms+(is_ambient(id) ? 50u : 0u);
+      const auto target=ordinary ? streaming::delay(item.local_m,item.police_priority || e.police,base_delay) : base_delay;
+      if (e.stream_delay_ms<0) e.stream_delay_ms=static_cast<float>(target);
+      else e.stream_delay_ms=streaming::slew_delay(e.stream_delay_ms,static_cast<float>(target),elapsed);
+      e.interp.delay_ms=static_cast<std::uint32_t>(std::lround(e.stream_delay_ms));
+    }
+    if (local_driver && e.far_visual) {
+      e.car.release(e.handle); n::FreezeCarPosition(e.handle,false); e.far_visual=false;
+    }
+    if (!hosting && e.type==EntityType::Vehicle && e.sim_owner!=my_id && !local_driver) {
+      bool local_occupant=false;
+      if (item.local_m>200.0f || e.far_visual) {
+        auto inside=[&](n::Ped ped){return ped && n::DoesCharExist(ped) && n::IsCharInCar(ped,e.handle);};
+        local_occupant=inside(native_me) || (local_ped!=native_me && inside(local_ped));
+      }
+      // Prioritised pursuit cars keep physical motion beyond ordinary visual
+      // LOD ONLY where GTA reports world collision ready. Never force-load a city.
+      const bool pursuit_physics=e.police_priority && !n::invoke<bool>(0x6EA72622 /* IS_CAR_WAITING_FOR_WORLD_COLLISION */,e.handle);
+      const bool visual=!e.attached && !pursuit_physics && streaming::visual_mode(item.local_m,e.far_visual,local_occupant);
+      if (visual!=e.far_visual) {
+        e.car.release(e.handle); n::FreezeCarPosition(e.handle,visual); e.far_visual=visual;
+        if (!visual) { const auto& s=e.last; n::SetCarForwardSpeed(e.handle,forward_speed(CarPose{s.x,s.y,s.z,s.qx,s.qy,s.qz,s.qw,s.vx,s.vy,s.vz,0})); }
+      }
+      // AE2460 has an unsafe allocation-failure path. Never call this native
+      // without a verified free render-node budget and a512-node reserve.
+      if (!e.forced_render && render_slots_>streaming::render_reserve) {
+        // Factories earlier in this frame also consume these shared nodes.
+        // Recheck immediately, not just against the pre-spawn frame snapshot.
+        render_slots_=population::free_slots(population::Kind::RenderNode).value_or(0);
+        if (render_slots_>streaming::render_reserve) {
+          n::invoke(0x4A4B0F18 /* SET_VEHICLE_ALWAYS_RENDER */,e.handle);
+          --render_slots_; e.forced_render=true;
+        }
+      }
+    }
     if (e.sim_owner == my_id) {
       if (!e.live) make_live(e);
       const EntityState before = e.last;
@@ -956,7 +1175,9 @@ void EntitySync::tick(std::uint32_t now_ms, std::uint8_t my_id, bool hosting, co
         e.last.health_revision = e.health_revision;
         e.last.seq = ++e.seq;
         net.send_game(encode_entity_state(e.last), true);
+        send_npc_health(e,net);
         e.last_send_ms = now_ms;
+        e.send_clock.mark(now_ms, rate);
       }
       if (e.attached) continue;
       if (is_precise(id)) {
@@ -976,7 +1197,7 @@ void EntitySync::tick(std::uint32_t now_ms, std::uint8_t my_id, bool hosting, co
         }
         continue;
       }
-      if (now_ms - e.last_send_ms >= (is_ambient(id) && !e.retained ? ambient_interval : interval)) {
+      if (e.send_clock.due(now_ms, rate)) {
         e.last_send_ms = now_ms;
         e.last.seq = ++e.seq;
         net.send_game(encode_entity_state(e.last), false);
@@ -984,8 +1205,62 @@ void EntitySync::tick(std::uint32_t now_ms, std::uint8_t my_id, bool hosting, co
     } else {
       if (e.live) make_follower(e);
       if (e.attached) continue;
-      if (auto s = e.interp.sample(now_ms)) pose_follower(e, *s, now_ms);
+      if (e.type==EntityType::Vehicle && (!e.received_state || net::steady_ms()-e.interp.last_arrival_ms()>std::clamp(1500u/std::max(rate,1u),300u,1000u))) {
+        e.car.release(e.handle);vehicle_engine::release_controls(e.handle);
+        continue; // don't push forever toward a held extrapolation with stale gas
+      }
+      // Packet cadence is NOT playback cadence. Moving vehicles consume the
+      // interpolated timeline each frame; expensive appearance/damage is separate.
+      // Ped tasks and non-precise objects can still use their bounded scheduler.
+      const auto pose_hz=streaming::pose_rate(e.type==EntityType::Vehicle && !e.far_visual,
+          e.type==EntityType::Ped,rate,realtime_send_hz,e.police || item.police_priority);
+      if (e.type!=EntityType::Vehicle && !is_precise(id) && !e.pose_clock.due(now_ms,pose_hz)) continue;
+      if (auto s = e.interp.sample(now_ms)) {pose_follower(e,*s,now_ms);e.controls_due=e.type==EntityType::Vehicle && e.pose_clock.due(now_ms,std::clamp(rate,1u,20u));}
     }
+  }
+  // Apply AFTER seated puppets have been bound. WARP_CHAR_INTO_CAR and its
+  // default idle drive task must not be the last writer of pedals/ignition.
+  static std::uint32_t last_input_log=0;
+  for (auto& [id,e]:ents_) {
+    if (e.type!=EntityType::Vehicle) continue;
+    if (e.live || e.sim_owner==my_id || e.attached || !exists(e.type,e.handle) || locally_driven(e.handle)) {
+      vehicle_engine::release_controls(e.handle);continue;
+    }
+    if (e.car.blocked() && e.posed_controls.available() && now_ms-last_input_log>=5000) {
+      last_input_log=now_ms;
+      const auto native=vehicle_engine::read(e.handle);
+      log::info("Vehicle inputs {} epoch {} owner #{} follower BLOCKED / PRE-AI observation (not physics-input proof): source gas {:.2f} brake {:.2f} steer {:.2f} HB {} gear {} RPM {:.2f}; native-before valid {} gas {:.2f} brake {:.2f} HB {} RPM {:.2f}",
+        id,e.epoch,e.sim_owner,e.posed_controls.gas,e.posed_controls.brake,e.posed_controls.steer,
+        !!(e.posed_controls.flags&VehicleControls::kHandbrake),e.posed_controls.gear,e.posed_rpm,
+        native.controls.available(),native.controls.gas,native.controls.brake,
+        !!(native.controls.flags&VehicleControls::kHandbrake),native.rpm);
+    }
+    if (!e.received_state || net::steady_ms()-e.interp.last_arrival_ms()>300) {
+      vehicle_engine::release_controls(e.handle);continue; // owner epoch/freshness fence
+    }
+    if (!e.controls_due) continue; // post-AI lease holds between bounded script applications
+    vehicle_engine::apply_controls(e.handle,{e.posed_engine_state,e.posed_rpm,e.posed_controls},capture_ped(),
+      net::steady_ms()-e.interp.last_arrival_ms());
+  }
+  static std::uint32_t last_police_stream_log=0;
+  if (now_ms-last_police_stream_log>=5000) {
+    last_police_stream_log=now_ms;
+    unsigned tagged=0,priority=0,curved=0,visual=0;
+    for (const auto& [id,e]:ents_) if (e.type==EntityType::Vehicle && e.police) {
+      ++tagged;priority+=e.police_priority;curved+=e.sim_owner!=my_id && e.handle!=0;visual+=e.far_visual;
+    }
+    log::info("Police vehicle stream: {} tagged, {} priority, {} curve-configured replicas, {} visual; configured realtime {} Hz / {}ms (not measured receive rate)",
+        tagged,priority,curved,visual,realtime_send_hz,realtime_interp_ms);
+  }
+  static std::uint32_t last_stream_log=0;
+  if (!hosting && now_ms-last_stream_log>=5000) {
+    last_stream_log=now_ms;
+    unsigned cars=0,pending=0,visual=0,forced=0;
+    for (const auto& [id,e]:ents_) if (e.type==EntityType::Vehicle) {
+      ++cars; pending+=!e.handle; visual+=e.far_visual; forced+=e.forced_render;
+    }
+    log::info("Vehicle streaming: {} registered, {} pending, {} distant posed, {} render leases; free native slots car {} ped {} nodes {}",
+              cars,pending,visual,forced,car_spawn_slots_,ped_spawn_slots_,render_slots_);
   }
 }
 
@@ -996,7 +1271,7 @@ void EntitySync::clear(bool was_host) {
       if (exists(e.type, e.handle)) {
         if (!e.live) make_live(e); // return it to ordinary local simulation
         restore_native_health(e);
-        if (!e.pinned) {
+        if (!e.pinned && (!is_ambient(id) || e.retained || !was_host)) {
           auto h = e.handle;
           if (e.type == EntityType::Vehicle) n::invoke(0x20C76FD1 /* MARK_CAR_AS_NO_LONGER_NEEDED */, &h);
           if (e.type == EntityType::Ped) n::invoke(0x0B774604 /* MARK_CHAR_AS_NO_LONGER_NEEDED */, &h);
@@ -1008,11 +1283,12 @@ void EntitySync::clear(bool was_host) {
   }
   ents_.clear();
   pending_vehicles_.clear();
-  hit_serials_.clear();
+  hit_serials_.clear(); vehicle_hit_serials_.clear();
   registered_tokens_.clear();
   retired_.clear();
   players_.clear();
-  last_eval_ms_ = 0;
+  last_eval_ms_ = last_tick_ms_ = 0;
+  car_spawn_slots_=ped_spawn_slots_=render_slots_=0;
 }
 
 void EntitySync::restore_native_health(Entity& e) {
@@ -1024,10 +1300,15 @@ void EntitySync::restore_native_health(Entity& e) {
   e.buffered_health = false;
 }
 
+void EntitySync::send_npc_health(const Entity& e, net::Session& net) {
+  net.send_game(encode_npc_health({e.id,e.epoch,e.health_revision,e.last.health,e.hit_acknowledged}),true);
+}
+
 void EntitySync::publish_npc_health(Entity& e, net::Session& net) {
   e.last = read_local(e, net::steady_ms());
   e.last.seq = ++e.seq;
   net.send_game(encode_entity_state(e.last), true); // HP/death never depend on an unreliable snapshot
+  send_npc_health(e,net); // health and per-peer hit acknowledgement are atomic
   e.last_send_ms = e.last.time_ms;
 }
 
@@ -1058,20 +1339,30 @@ void EntitySync::apply_npc_hit(Entity& e, const NpcHit& hit, net::Session& net) 
 }
 
 void EntitySync::receive_npc_hit(const net::GameMessage& m, net::Session& net) {
-  const auto hit = decode_npc_hit(m.data);
-  if (!hit || !hit_serials_.accept(m.from, hit->serial)) return;
-  const auto it = ents_.find(hit->entity);
-  if (it == ents_.end() || it->second.type != EntityType::Ped || it->second.sim_owner != net::kHostId ||
-      hit->epoch != it->second.epoch || serial_newer(hit->observed_revision, it->second.health_revision) ||
-      !exists(EntityType::Ped, it->second.handle)) return;
-  const auto actor = std::find_if(players_.begin(), players_.end(), [&](const auto& p) { return p.id == m.from; });
-  // Deliberately generous: a legitimate locally observed hit wins over pose lag,
-  // but a packet cannot damage an arbitrary actor on the other side of the map.
-  if (actor == players_.end() || dist(it->second.last, actor->pos) > 200.0f) return;
-  const auto before = it->second.last.health;
-  apply_npc_hit(it->second, *hit, net);
-  if (!it->second.pinned && it->second.last.health < before)
-    police::npc_crime(m.from, it->second.police, it->second.last.health == 0, net);
+  const auto hit=decode_npc_hit(m.data);
+  if (!hit) { log::warn("NPC hit rejected: malformed report from #{}",m.from); return; }
+  auto reject=[&](const char* reason){log::warn("NPC hit {} from #{} serial {} rejected: {}",hit->entity,m.from,hit->serial,reason);};
+  const auto session=net.status();
+  if (m.from>=net::kMaxPlayers || std::none_of(session.players.begin(),session.players.end(),[&](const auto& p){return p.id==m.from;})) {
+    reject("sender not connected"); return;
+  }
+  if (!hit_serials_.accept(m.from,hit->serial)) { reject("duplicate/stale serial"); return; }
+  const auto it=ents_.find(hit->entity);
+  if (it==ents_.end() || it->second.type!=EntityType::Ped) { reject("unknown NPC ID"); return; }
+  auto& e=it->second;
+  if (e.sim_owner!=net::kHostId || hit->epoch!=e.epoch) { reject("authority/epoch changed"); return; }
+  if (serial_newer(hit->observed_revision,e.health_revision)) { reject("future health revision"); return; }
+  if (!exists(EntityType::Ped,e.handle)) { reject("native actor gone"); return; }
+  if ((hit->flags & NpcHit::kObservedDeath) && e.pinned) { reject("unattributed story death"); return; }
+  // The client's locally observed hit is authoritative for CONTACT. Do not
+  // veto it using the host's different position, raycast or distance to victim.
+  const auto before=e.last.health;
+  e.hit_acknowledged[m.from]=hit->serial;
+  if (!before) publish_npc_health(e,net); // acknowledge even a concurrent/duplicate death
+  else apply_npc_hit(e,*hit,net);
+  log::info("NPC hit accepted entity {} from #{} serial {} epoch {}",e.id,m.from,hit->serial,hit->epoch);
+  if (!e.pinned && !(hit->flags & NpcHit::kObservedDeath) && e.last.health<before)
+    police::npc_crime(m.from,e.police,e.last.health==0,net);
 }
 
 std::vector<Damage> EntitySync::collect_hits(n::Ped attacker, std::uint8_t my_id, bool hosting, net::Session& net) {
@@ -1079,17 +1370,31 @@ std::vector<Damage> EntitySync::collect_hits(n::Ped attacker, std::uint8_t my_id
   if (!attacker || !n::DoesCharExist(attacker)) return hits;
   n::Vehicle own_car = n::IsCharInAnyCar(attacker) ? n::StoreCarCharIsInNoSave(attacker) : 0;
   if (own_car && n::GetDriverOfCar(own_car) != attacker) own_car = 0;
+  const auto native_hero=n::GetPlayerChar(n::GetPlayerId());
+  n::Vehicle hero_car=0;
+  if (native_hero && native_hero!=attacker && n::DoesCharExist(native_hero) && n::IsCharInAnyCar(native_hero)) {
+    hero_car=n::StoreCarCharIsInNoSave(native_hero);
+    if (hero_car && n::GetDriverOfCar(hero_car)!=native_hero) hero_car=0;
+  }
   std::uint32_t weapon = 0;
   n::invoke(kGetCurrentCharWeapon, attacker, &weapon);
+  const bool recent_shot=weapon_probe::recent_source_shot() || n::invoke<bool>(kIsCharShooting,attacker) ||
+      (native_hero && native_hero!=attacker && n::DoesCharExist(native_hero) && n::invoke<bool>(kIsCharShooting,native_hero));
   struct Source { std::uint8_t player = 255; bool vehicle = false; };
   auto source = [&](n::Ped victim) -> Source {
+    // Weapon attribution wins over a remembered contact with a parked car.
+    if (n::HasCharBeenDamagedByChar(victim,attacker) ||
+        (native_hero && native_hero!=attacker && n::DoesCharExist(native_hero) && n::HasCharBeenDamagedByChar(victim,native_hero))) return {my_id,false};
     if (own_car && n::invoke<bool>(0x30A65021 /* HAS_CHAR_BEEN_DAMAGED_BY_CAR */, victim, own_car)) return {my_id, true};
+    if (hero_car && n::invoke<bool>(0x30A65021,victim,hero_car)) return {my_id,true};
     for (const auto& [car_id, car] : ents_) {
       (void)car_id;
       if (car.type == EntityType::Vehicle && exists(car.type, car.handle) &&
           n::invoke<bool>(0x30A65021, victim, car.handle)) return {car.sim_owner, true};
     }
-    if (n::HasCharBeenDamagedByChar(victim, attacker)) return {my_id, false};
+    for (const auto& [id,ped]:ents_)
+      if (ped.type==EntityType::Ped && ped.handle!=victim && exists(ped.type,ped.handle) && n::HasCharBeenDamagedByChar(victim,ped.handle))
+        return {ped.sim_owner,false}; // a replica NPC's bullets belong to its real owner
     if (player_ped) for (std::uint8_t p = 0; p < net::kMaxPlayers; ++p) {
       const auto ped = player_ped(p);
       if (p != my_id && ped && n::DoesCharExist(ped) && n::HasCharBeenDamagedByChar(victim, ped)) return {p, false};
@@ -1103,40 +1408,57 @@ std::vector<Damage> EntitySync::collect_hits(n::Ped attacker, std::uint8_t my_id
       if ((e.live && !e.logical_health) || (!e.live && !e.last.health)) continue;
       const bool dead = n::IsCharDead(e.handle);
       const auto h = n::GetCharHealth(e.handle);
-      const auto lost = dead ? (e.live ? e.logical_health : e.last.health) : h < kPedBuffer ? kPedBuffer - h : 0;
-      const auto by = lost ? source(e.handle) : Source{};
-      if (dead && !e.live && by.player != my_id && !e.local_death_reported) {
-        // A non-authoritative mirror died from someone else's local physics.
-        // It must not stay a corpse forever while the real owner is alive.
-        e.driver.reset();
-        n::DeleteChar(e.handle);
-        e.handle = 0;
-        continue;
-      }
-      if (lost && (!e.live ? by.player == my_id : by.player == my_id || by.player == 255 || dead)) {
+      const auto baseline=e.live ? kPedBuffer : e.ped_shown_health;
+      const auto lost=dead ? (e.live ? e.logical_health : e.ped_shown_health) : h<baseline ? baseline-h : 0;
+      auto by=lost ? source(e.handle) : Source{};
+      if (!e.live && lost && by.player==255 && recent_shot && weapon &&
+          n::invoke<bool>(0x6DB26E07 /* HAS_CHAR_BEEN_DAMAGED_BY_WEAPON */,e.handle,weapon)) by={my_id,false};
+      // A genuinely observed ordinary local death is a reliable outcome too.
+      // Do not silently delete/respawn it alive because its last attacker tag
+      // was lost. Unattributed outcomes do not charge an innocent player a crime.
+      const bool observed_death=dead && !e.live && !e.pinned && by.player!=my_id;
+      const bool report=lost && (e.live ? by.player==my_id || by.player==255 || dead : by.player==my_id || observed_death);
+      if (report && !e.local_death_reported) {
         NpcHit hit;
-        hit.entity = id, hit.epoch = e.epoch, hit.observed_revision = e.last.health_revision;
-        hit.amount = static_cast<std::uint16_t>(std::min<std::uint32_t>(lost, 65535));
-        hit.weapon = by.vehicle ? 254u : weapon;
-        if (by.vehicle) hit.flags |= NpcHit::kVehicle;
-        if (dead) hit.flags |= NpcHit::kFatal;
-        if (n::invoke<bool>(kIsCharOnFire, e.handle)) hit.flags |= NpcHit::kFire;
-        const auto velocity = n::GetCharVelocity(e.handle);
-        hit.vx = std::clamp(velocity.x, -80.0f, 80.0f);
-        hit.vy = std::clamp(velocity.y, -80.0f, 80.0f);
-        hit.vz = std::clamp(velocity.z, -80.0f, 80.0f);
-        if (hosting && e.live) apply_npc_hit(e, hit, net);
-        else if (!e.local_death_reported) {
+        hit.entity=id; hit.epoch=e.epoch; hit.observed_revision=e.health_revision;
+        hit.amount=static_cast<std::uint16_t>(std::min<std::uint32_t>(lost,65535));
+        hit.weapon=by.vehicle ? 254u : weapon;
+        const bool fatal=dead || (!e.live && hit.amount>=e.npc_health.shown_health());
+        if (by.vehicle) hit.flags|=NpcHit::kVehicle;
+        if (fatal) hit.flags|=NpcHit::kFatal;
+        if (observed_death) hit.flags|=NpcHit::kObservedDeath;
+        if (n::invoke<bool>(kIsCharOnFire,e.handle)) hit.flags|=NpcHit::kFire;
+        const auto velocity=n::GetCharVelocity(e.handle);
+        auto finite_velocity=[](float v){return std::isfinite(v) ? std::clamp(v,-80.0f,80.0f) : 0.0f;};
+        hit.vx=finite_velocity(velocity.x); hit.vy=finite_velocity(velocity.y); hit.vz=finite_velocity(velocity.z);
+        if (hosting && e.live) apply_npc_hit(e,hit,net);
+        else {
           if (!++next_hit_serial_) ++next_hit_serial_;
-          hit.serial = next_hit_serial_;
-          net.send_game(encode_npc_hit(hit), true);
-          e.local_death_reported = dead;
+          hit.serial=next_hit_serial_;
+          e.npc_health.hit(hit.serial,hit.amount,fatal);
+          net.send_game(encode_npc_hit(hit),true);
+          e.local_death_reported=fatal;
+          log::info("NPC hit sent entity {} serial {} HP loss {} fatal {} observed {} revision {}",id,hit.serial,hit.amount,fatal,observed_death,hit.observed_revision);
         }
       }
-      // A host-side physical collision from a REMOTE car is only a mirror.
-      // The real driver's reliable report supplies HP: don't apply both impacts.
-      if (lost && !dead && (!e.live || e.logical_health)) n::SetCharHealth(e.handle, kPedBuffer);
-      n::ClearCharLastDamageEntity(e.handle);
+      if (e.live) {
+        // Host buffer still suppresses duplicate impacts from REMOTE mirrors.
+        // The real driver/shooter sends its reliable report exactly once.
+        if (lost && !dead && e.logical_health) n::SetCharHealth(e.handle,kPedBuffer);
+      } else {
+        const auto shown=e.npc_health.shown_health();
+        if (dead && shown && !e.local_death_reported) {
+          // Only a protected story actor with an unattributed cosmetic death
+          // reaches this path; ordinary deaths are never discarded this way.
+          if (e.driver) e.driver->despawn();
+          e.driver.reset(); n::DeleteChar(e.handle); e.handle=0;
+        } else if (!dead && h!=shown) n::SetCharHealth(e.handle,shown);
+        e.ped_shown_health=shown;
+      }
+      if (e.handle) {
+        n::ClearCharLastDamageEntity(e.handle);
+        if (!e.live) n::invoke(0x718508B4 /* CLEAR_CHAR_LAST_WEAPON_DAMAGE */,e.handle);
+      }
       continue;
     }
     if (e.live) continue;
@@ -1147,36 +1469,70 @@ std::vector<Damage> EntitySync::collect_hits(n::Ped attacker, std::uint8_t my_id
       continue; // don't erase the real driver's damage/engine state while waiting for commit
     }
     const auto h = n::GetCarHealth(e.handle);
-    auto lost = h < e.car_shown_health ? e.car_shown_health - h : 0;
+    const auto lost = h < e.car_shown_health ? e.car_shown_health - h : 0;
     const auto engine = n::GetEngineHealth(e.handle);
-    if (std::isfinite(engine)) lost = std::max(lost, static_cast<std::uint32_t>(
-        std::clamp(e.car_shown_engine - engine, 0.0f, 65535.0f)));
-    const bool by_attacker = n::HasCarBeenDamagedByChar(e.handle, attacker);
+    const float engine_lost=std::isfinite(engine) && std::isfinite(e.car_shown_engine) ?
+        std::clamp(e.car_shown_engine-engine,0.0f,65535.0f) : 0.0f;
+    const bool by_car=(lost || engine_lost>0) && ((own_car && own_car!=e.handle && n::GetDriverOfCar(own_car)==attacker && n::invoke<bool>(0x119A668D,e.handle,own_car)) ||
+        (hero_car && hero_car!=e.handle && n::GetDriverOfCar(hero_car)==native_hero && n::invoke<bool>(0x119A668D,e.handle,hero_car)));
+    const bool by_attacker = by_car || n::HasCarBeenDamagedByChar(e.handle, attacker) ||
+        (native_hero && native_hero!=attacker && n::DoesCharExist(native_hero) && n::HasCarBeenDamagedByChar(e.handle,native_hero));
+    const bool fatal=!h && e.car_shown_health>0;
+    if (lost || engine_lost>0.5f || by_attacker) vehicle_props::notify_changed(e.handle);
     n::SetCarHealth(e.handle, e.last.health);
     n::SetEngineHealth(e.handle, e.last.engine_health);
     e.car_shown_health = e.last.health, e.car_shown_engine = e.last.engine_health;
     n::ClearCarLastDamageEntity(e.handle);
-    if (lost && by_attacker) hits.push_back({DamageTarget::Entity, id,
-        static_cast<std::uint16_t>(std::min<std::uint32_t>(lost, 65535)), weapon});
+    if (by_attacker && (lost || engine_lost || fatal)) {
+      Damage d{DamageTarget::Entity,id,static_cast<std::uint16_t>(std::min<std::uint32_t>(lost,65535)),weapon};
+      d.epoch=e.epoch; if (!++next_hit_serial_) ++next_hit_serial_;
+      d.observed_body=static_cast<std::uint16_t>(std::min(h,65535u));
+      d.observed_engine=std::isfinite(engine)?std::clamp(engine,-4000.0f,65535.0f):0.0f;
+      d.serial=next_hit_serial_; d.engine_amount=engine_lost; d.flags=fatal ? Damage::kVehicleFatal : 0;
+      hits.push_back(d);
+    }
   }
   return hits;
 }
 
-void EntitySync::apply_damage(std::uint32_t id, std::uint16_t amount, std::uint8_t my_id) {
-  auto it = ents_.find(id);
-  if (it == ents_.end()) return;
-  Entity& e = it->second;
-  if (e.sim_owner != my_id || e.type != EntityType::Vehicle || !exists(e.type, e.handle)) return;
-  const std::uint32_t h = n::GetCarHealth(e.handle);
-  n::SetCarHealth(e.handle, h > amount ? h - amount : 0);
-  log::info("Entity {}: took {} damage (owner-applied)", id, amount);
+void EntitySync::apply_damage(const Damage& d,std::uint8_t sender,net::Session& net) {
+  const auto status=net.status();
+  if (d.kind!=DamageTarget::Entity || sender>=net::kMaxPlayers || !d.serial ||
+      !std::isfinite(d.engine_amount) || d.engine_amount<0 || d.engine_amount>65535 || (d.flags&~Damage::kVehicleFatal)) return;
+  if (sender!=net::kHostId && std::none_of(status.players.begin(),status.players.end(),[&](const auto& p){return p.id==sender;})) return;
+  const auto it=ents_.find(d.target);
+  if (it==ents_.end()) return;
+  auto& e=it->second;
+  const bool handoff=handoff_damage_window(d.epoch,e.previous_epoch,e.epoch,net::steady_ms()-e.handoff_ms);
+  if (e.type!=EntityType::Vehicle || e.sim_owner!=status.my_id || (d.epoch!=e.epoch && !handoff) || !exists(e.type,e.handle)) return;
+  if (!vehicle_hit_serials_.accept(sender,d.serial)) return;
+  const auto h=n::GetCarHealth(e.handle);
+  const auto engine=n::GetEngineHealth(e.handle);
+  const bool fatal=(d.flags&Damage::kVehicleFatal)!=0;
+  // A transferred snapshot may already include part (or all) of this crash.
+  // In that case reconcile to the reported post-impact ceiling, never subtract twice.
+  const auto body_after=h>d.amount ? h-d.amount : 0u;
+  if (fatal || d.amount) n::SetCarHealth(e.handle,fatal ? 0u : handoff ? std::max(body_after,std::min(h,unsigned(d.observed_body))) : body_after);
+  if (fatal) n::SetEngineHealth(e.handle,-4000.0f);
+  else if (d.engine_amount && std::isfinite(engine)) {
+    const auto after=std::max(-4000.0f,engine-d.engine_amount);
+    n::SetEngineHealth(e.handle,handoff ? std::max(after,std::min(engine,d.observed_engine)) : after);
+  }
+  log::info("Vehicle hit accepted {} from #{} epoch {} serial {} body {} engine {:.1f} fatal {}",d.target,sender,d.epoch,d.serial,d.amount,d.engine_amount,fatal);
 }
 
 std::vector<EntityStatus> EntitySync::status() const {
   std::vector<EntityStatus> out;
-  for (const auto& [id, e] : ents_)
+  const auto now = net::steady_ms();
+  for (const auto& [id, e] : ents_) {
+    const auto& stats = e.interp.stats();
+    const auto samples = stats.interpolated + stats.extrapolated;
+    const auto age = e.interp.last_arrival_ms() ? now - e.interp.last_arrival_ms() : 0;
     out.push_back({id, e.type, e.sim_owner, e.handle != 0, e.live, e.last.x, e.last.y, e.last.z, e.migrations,
-                   e.car.error_m, e.car.gain(), e.car.steer(), e.car.snaps, e.car.blocked()});
+                   e.car.error_m, e.car.gain(), e.car.steer(), e.car.snaps, e.car.blocked(),
+                   age > 1000 ? 0.0f : e.interp.receive_hz(),
+                   samples ? 100.0f * static_cast<float>(stats.extrapolated) / static_cast<float>(samples) : 0.0f, age,e.police,e.last.health,e.car.traffic_playback(),e.car.traffic_rebases()});
+  }
   return out;
 }
 

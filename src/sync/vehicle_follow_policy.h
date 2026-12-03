@@ -15,6 +15,21 @@ inline FollowStep follow_step(std::uint32_t elapsed_ms,bool first) {
   const auto dt=elapsed_ms/1000.0f;
   return {std::min(dt,0.25f),std::min(dt,0.05f),true,elapsed_ms>250};
 }
+// After a blocked follower backs off, periodically test a short bounded push.
+// A zero-force state must not latch forever after the obstacle has gone away.
+inline bool blocked_retry_allowed(float blocked_seconds) {
+  if (!std::isfinite(blocked_seconds)) return false;
+  if (blocked_seconds <= 0.75f) return true;
+  return std::fmod(blocked_seconds - 0.75f, 0.65f) >= 0.5f;
+}
+// No freeze: merely omit redundant force/rotation setters for an already
+// aligned, motionless body. Native contacts/driver input still wake it normally.
+inline bool follower_at_rest(float error,float dz,float target_speed,float local_speed,float rotation_dot) {
+  return std::isfinite(error)&&std::isfinite(dz)&&std::isfinite(target_speed)&&std::isfinite(local_speed)&&
+    std::isfinite(rotation_dot) && error>=0 && error<0.02f && std::fabs(dz)<0.05f &&
+    target_speed>=0 && target_speed<0.02f && local_speed>=0 && local_speed<0.02f &&
+    std::fabs(rotation_dot)>0.999999f;
+}
 struct SteeringLease {
   bool active=false;
   void mark() { active=true; }

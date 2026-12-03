@@ -22,11 +22,13 @@
 #include "core/log_export.h"
 #include "game/episode.h"
 #include "game/model_swap.h"
+#include "game/session_pause.h"
 #include "game/phone.h"
 #include "net/steam.h"
 #include "net/steam_relay.h"
 #include "net/upnp.h"
 #include "core/log.h"
+#include "core/tick_profile.h"
 #include "game/script.h"
 #include "sync/local_player.h"
 #include "sync/player_state.h"
@@ -215,8 +217,14 @@ void update_client_mode(n::Ped me) {
   }
 }
 bool g_host_was_down = true, g_join_was_down = true, g_invade_was_down = true;
-std::uint32_t g_last_send = 0;
+sync::SendCadence g_player_send_clock;
 std::uint16_t g_seq = 0;
+struct RateSample {
+  bool started = false;
+  std::uint32_t at = 0, last_tick = 0, ticks = 0, enqueued = 0, received = 0, max_gap = 0;
+  float enqueue_hz = 0, receive_hz = 0, tick_hz = 0;
+  std::uint32_t shown_gap = 0;
+} g_rate;
 
 std::mutex g_status_mutex;
 Status g_status;
@@ -235,7 +243,7 @@ net::Session& session() {
 Remote& remote(std::uint8_t id) {
   auto [it, inserted] = g_remotes.try_emplace(id);
   if (inserted) {
-    it->second.interp.delay_ms = g_cfg.interp_delay_ms;
+    it->second.interp.delay_ms = g_cfg.realtime_interp_ms;
     it->second.puppet = sync::Puppet(g_cfg.puppet_model, g_cfg.animated_puppets);
   }
   return it->second;
@@ -763,6 +771,10 @@ void configure_cutscenes() {
 
 void configure(const Settings& s) {
   g_cfg = s;
+  g_cfg.realtime_hz=std::clamp(g_cfg.realtime_hz,1u,20u);
+  g_cfg.send_hz=std::clamp(g_cfg.send_hz,1u,10u);
+  g_cfg.realtime_interp_ms=std::clamp(g_cfg.realtime_interp_ms,100u,500u);
+  if (!session_pause::install()) log::error("Realtime: native menu pause protection unavailable; inspect CE/hooks");
   configure_cutscenes();
   story::dialogue::set_host_ped_provider([] {
     const auto it = g_remotes.find(net::kHostId);
@@ -773,7 +785,10 @@ void configure(const Settings& s) {
     return it != g_remotes.end() ? it->second.puppet.ped() : 0;
   });
   g_entities.interp_delay_ms = s.interp_delay_ms;
-  g_entities.send_hz = s.send_hz;
+  g_entities.send_hz = g_cfg.send_hz;
+  g_entities.realtime_send_hz = g_cfg.realtime_hz;
+  g_entities.realtime_interp_ms = g_cfg.realtime_interp_ms;
+  log::info("Shared traffic: players/police {} Hz, buffer {} ms; host budget 20..64 cars including 8 police, 32 crew/cops/walkers; interest 320/50m, factories <=4/tick",g_cfg.realtime_hz,g_cfg.realtime_interp_ms);
   g_entities.vehicle_physics_follow = s.physics_follow;
   g_entities.vehicle_force_type = s.vehicle_force_type;
   g_entities.vehicle_driver = [](std::uint32_t id) { return g_boarding.driver(id); };
@@ -783,10 +798,12 @@ void configure(const Settings& s) {
 }
 
 void tick() {
+  TickProfile profile;
   episode::tick();
   model_swap::tick();
   {
     const net::SessionStatus s0 = session().status();
+    session_pause::set_active(s0.mode != net::Mode::Idle); // includes connection setup
     g_my_role = s0.mode == net::Mode::Idle || s0.mode == net::Mode::Hosting ? net::Role::Coop : s0.my_role;
     // The episode's own protagonist model, measured while nothing of ours has changed the player.
     if (s0.mode == net::Mode::Idle && !g_client_mode && !g_restore_pending && !character::editor_active())
@@ -924,6 +941,8 @@ void tick() {
         break;
       case K::Connected:
         log::info("Connected; we are player {} ({})", e.id, e.role == net::Role::Invader ? "invader" : "co-op");
+        g_player_send_clock.reset();
+        g_rate = {};
         g_want_client_mode = true;
         g_want_client_mode_at = GetTickCount();
         episode_sync::on_connected(net);
@@ -934,6 +953,8 @@ void tick() {
         break;
       case K::Disconnected:
         log::info("Disconnected: {}", e.text);
+        g_player_send_clock.reset();
+        g_rate = {};
         upnp::close();
         // Tell the player why (version mismatch, session full, host gone, ...); a deliberate
         // leave already said so.
@@ -968,6 +989,7 @@ void tick() {
 
   const std::uint32_t now = net::steady_ms();
   const net::SessionStatus ss = net.status();
+  session_pause::set_active(ss.mode != net::Mode::Idle); // host/join may have started in handle_phone
   const bool active = ss.mode == net::Mode::Hosting || ss.mode == net::Mode::Joined;
   if (active) g_was_host = ss.mode == net::Mode::Hosting;
   {
@@ -987,13 +1009,19 @@ void tick() {
   g_boarding.tick(active, g_was_host, ss.my_id, me, now, g_entities, net);
   if (local) g_boarding.capture(me, ss.my_id, *local, g_entities);
 
-  // Fixed cadence: advance the send clock by whole intervals so uneven frame times don't
-  // drag the rate below send_hz; after a long stall (pause), resync instead of bursting.
-  const std::uint32_t interval = 1000 / g_cfg.send_hz;
-  if (active && local && now - g_last_send >= interval) {
-    g_last_send = (now - g_last_send >= 4 * interval) ? now : g_last_send + interval;
+  // Fractional wall-clock cadence:30Hz even with quantized/uneven frame times,
+  // no catch-up packet burst after a stall. This is snapshot rate, not GTA physics TPS.
+  if (!active) { g_player_send_clock.reset(); g_rate = {}; }
+  else {
+    if (!g_rate.started) g_rate.started = true, g_rate.at = g_rate.last_tick = now;
+    g_rate.max_gap = std::max(g_rate.max_gap, now - g_rate.last_tick);
+    g_rate.last_tick = now;
+    ++g_rate.ticks;
+  }
+  if (active && local && g_player_send_clock.due(now, g_cfg.realtime_hz)) {
     local->seq = ++g_seq;
     net.send_state(*local);
+    ++g_rate.enqueued;
   }
 
   // Only players currently in the session count. Packets from a player who just left can
@@ -1017,8 +1045,12 @@ void tick() {
       ++it;
     }
   }
+  profile.mark(0);
   for (const auto& u : net.drain_states())
-    if (in_session(u.id)) remote(u.id).interp.push(u.state, u.arrival_ms);
+    if (in_session(u.id)) {
+      remote(u.id).interp.push(u.state, u.arrival_ms);
+      ++g_rate.received;
+    }
   // Protocol v7 uses entity states for every car. Drain the legacy lane, but never
   // instantiate a second vehicle from it (headless tools may still emit it).
   net.drain_vehicles();
@@ -1054,7 +1086,13 @@ void tick() {
         if (veh) {
           r.pose.up(r.puppet.ped());
           g_entities.prepare_player_seat(claim->vehicle, claim->seat, r.puppet.ped());
-          r.puppet.sit_in(veh, claim->seat, claim->confirmed);
+          const bool same_pose_seat=smp->in_vehicle && smp->vehicle_id==claim->vehicle && smp->seat==claim->seat;
+          r.puppet.sit_in(veh, claim->seat, claim->confirmed && same_pose_seat);
+        } else if (smp->in_vehicle && r.puppet.in_vehicle()) {
+          // Reliable seat-release may precede the delayed visual snapshot.
+          // Hold the existing seat until the rendered owner actually exits;
+          // never steer/walk an in-car pose through the car's chassis.
+          r.pose.up(r.puppet.ped());
         } else {
           // On foot, or their car hasn't arrived here yet: follow their position on foot.
           if (r.puppet.in_vehicle()) r.puppet.leave_vehicle(at);
@@ -1142,15 +1180,18 @@ void tick() {
   }
 
   // Networked entities (M4) and combat messages (M5).
+  profile.mark(1);
   if (active) {
     process_pending_spawn(me);
     const bool is_invader = ss.my_role == net::Role::Invader;
     // Capture physical hits BEFORE posing followers or processing a newer HP
     // snapshot. NPC hits use reliable, serialised host arbitration (message82).
+    vehicle_props::collect_damage(true,g_entities,net);
     for (const auto& hit : g_entities.collect_hits(me, ss.my_id, g_was_host, net)) {
       net.send_game(sync::encode_damage(hit), true);
       log::info("Hit vehicle entity {} for {}", hit.target, hit.amount);
     }
+    profile.mark(2);
     for (const auto& m : net.drain_game()) {
       if (!in_session(m.from)) continue;
       if (sync::police::is_msg(m.data)) {
@@ -1238,7 +1279,7 @@ void tick() {
         continue;
       }
       if (vehicle_props::is_msg(m.data)) {
-        vehicle_props::on_message(m);
+        vehicle_props::on_message(m,g_entities,net);
         continue;
       }
       if (radio_sync::is_msg(m.data)) {
@@ -1272,7 +1313,7 @@ void tick() {
           log::info("Took {} damage from player #{} (weapon {}), health {} -> {}", d.amount, m.from, d.weapon, h,
                     h > d.amount ? h - d.amount : 0);
         } else if (d.kind == sync::DamageTarget::Entity) {
-          g_entities.apply_damage(d.target, d.amount, ss.my_id);
+          g_entities.apply_damage(d,m.from,net);
         }
         continue;
       }
@@ -1295,6 +1336,7 @@ void tick() {
       if (story::client_on_message(m, g_entities)) continue; // story text/blips from the host
       g_entities.on_message(m, ss.my_id, g_was_host, net);
     }
+    profile.mark(3);
     // Story (M6): the host sends what its story scripts did this frame; clients retry
     // blips whose entity copy wasn't there yet.
     story::host_tick(g_was_host, net, g_entities);
@@ -1333,9 +1375,13 @@ void tick() {
     };
     attach_sync::host_tick(g_was_host, net, g_entities);
     if (!g_was_host) attach_sync::client_tick(g_entities);
-    sync::ambient::tick(now, true, g_was_host, session_settings::current().ambient_sync, ss.my_id, positions, g_entities, net);
+    sync::ambient::tick(now, true, g_was_host, session_settings::current().ambient_sync, ss.my_id, positions,
+                        g_entities, net);
+    profile.mark(4);
     g_entities.tick(now, ss.my_id, g_was_host, positions, net);
+    profile.mark(5);
     vehicle_props::tick(true, g_was_host, g_entities, net);
+    profile.mark(6);
   }
   if (!active) {
     invasion::Frame none;
@@ -1345,15 +1391,16 @@ void tick() {
   if (!active) story::host_tick(false, net, g_entities), ped_looks::host_tick(false, net, g_entities); // no session: capture stays off
   if (!active) vehicle_props::tick(false, false, g_entities, net);
   if (!active) sync::ambient::tick(now, false, false, false, 0, {}, g_entities, net); // restores density
+  sync::police::update_blips(active,g_was_host,session_settings::current().ambient_sync,g_entities,net);
   if (me) g_my_last_health = n::GetCharHealth(me);
   const auto entities = g_entities.status();
   static std::uint32_t last_elog = now;
   if (!entities.empty() && now - last_elog >= 10000) {
     last_elog = now;
     for (const auto& e : entities)
-      log::info("Entity {} ({}): sim owner #{}{}, at {:.1f} {:.1f} {:.1f}, {} migrations", e.id,
+      log::info("Entity {} ({}): sim owner #{}{}, at {:.1f} {:.1f} {:.1f}, {} migrations, RX {:.1f} Hz, age {} ms, extrap {:.1f}%", e.id,
                 e.type == sync::EntityType::Ped ? "ped" : "vehicle", e.sim_owner, e.live ? " (live here)" : "", e.x,
-                e.y, e.z, e.migrations);
+                e.y, e.z, e.migrations, e.receive_hz, e.packet_age_ms, e.extrapolated_pct);
   }
 
   static std::uint32_t last_log = now;
@@ -1369,18 +1416,34 @@ void tick() {
   std::vector<sync::RemoteVehicleStatus> vehicles;
   for (const auto& e : entities)
     if (e.type == sync::EntityType::Vehicle && !e.live)
-      vehicles.push_back({e.id, e.sim_owner, e.spawned, e.error_m, e.snaps, e.gain, e.blocked, e.steer});
+      vehicles.push_back({e.id,e.sim_owner,e.spawned,e.error_m,e.snaps,e.gain,e.blocked,e.steer,e.traffic_playback,e.traffic_rebases});
   static std::uint32_t last_vlog = now;
   if (!vehicles.empty() && now - last_vlog >= 10000) {
     last_vlog = now;
     for (const auto& v : vehicles)
-      log::info("Remote vehicle 0x{:08X} (owner #{}): {} err {:.1f} m, {} snaps, gain {:.3f}, steer {:+.2f}{}",
-                v.vehicle_id, v.owner, v.spawned ? "spawned" : "loading", v.error_m, v.snaps, v.gain, v.steer,
-                v.blocked ? ", BLOCKED" : "");
+      log::info("Remote vehicle 0x{:08X} (owner #{}): {} err {:.1f} m, {} snaps, gain {:.3f}, steer {:+.2f}{}, mode {} rebases {}",
+                v.vehicle_id,v.owner,v.spawned ? "spawned" : "loading",v.error_m,v.snaps,v.gain,v.steer,
+                v.blocked ? ", BLOCKED" : "",v.traffic_playback ? "trajectory" : "physics",v.traffic_rebases);
   }
 
+  if (active && g_rate.started && now - g_rate.at >= 5000) {
+    const float seconds = static_cast<float>(now - g_rate.at) / 1000.0f;
+    g_rate.enqueue_hz = g_rate.enqueued / seconds;
+    g_rate.receive_hz = g_rate.received / seconds;
+    g_rate.tick_hz = g_rate.ticks / seconds;
+    g_rate.shown_gap = g_rate.max_gap;
+    log::info("Realtime: target {} Hz, player enqueue {:.1f}/s, receive(sum) {:.1f}/s, game ticks {:.1f}/s, max gap {} ms",
+              g_cfg.realtime_hz, g_rate.enqueue_hz, g_rate.receive_hz, g_rate.tick_hz, g_rate.shown_gap);
+    g_rate.at = now;
+    g_rate.ticks = g_rate.enqueued = g_rate.received = g_rate.max_gap = 0;
+  }
   std::lock_guard lock(g_status_mutex);
   g_status.session = ss;
+  g_status.state_enqueue_hz = g_rate.enqueue_hz;
+  g_status.state_receive_hz = g_rate.receive_hz;
+  g_status.game_tick_hz = g_rate.tick_hz;
+  g_status.max_tick_gap_ms = g_rate.shown_gap;
+  g_status.last_game_tick_ms = now;
   g_status.remotes = std::move(remotes);
   g_status.vehicles = vehicles;
   g_status.entities = entities;

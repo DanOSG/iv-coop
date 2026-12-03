@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <set>
 #include <tuple>
 #include <optional>
 #include <vector>
@@ -14,13 +15,15 @@
 #include "game/natives.h"
 #include "net/bytes.h"
 #include "story/story_sync.h"
+#include "sync/vehicle_surface_contract.h"
+#include "sync/npc_hit_protocol.h"
 
 namespace ivc::vehicle_props {
 namespace {
 namespace n = natives;
 using native_hooks::Call;
 
-enum Kind : std::uint8_t { kAppearance = 0, kState = 1, kOp = 2 };
+enum Kind : std::uint8_t { kAppearance = 0, kState = 1, kOp = 2, kDamage = 3 };
 
 enum Op : std::uint8_t {
   OpenDoor = 1, ShutDoor, ControlDoor, BreakDoor, CloseAllDoors, LockDoors, SmashWindow, BurstTyre, FixTyre, FixCar,
@@ -34,10 +37,7 @@ struct Appearance {
   bool operator==(const Appearance&) const = default;
 };
 
-struct State {
-  std::uint8_t siren = 0, taxi = 0, tyres = 0, windows = 0, doors = 0; // tyres/windows/doors: burst/smashed/damaged
-  bool operator==(const State&) const = default;
-};
+using State=sync::VehicleSurface;
 
 struct WireOp {
   std::uint8_t op = 0;
@@ -86,10 +86,39 @@ struct Entry {
   bool app_dirty = false;
   std::vector<WireOp> todo;
   DWORD missing_since = 0;
+  std::uint32_t epoch=0,repair=0;
+  sync::VehicleSurfaceMessage source;
+  bool have_state=false;
+  State pending_local,pending_owner;
+  std::array<std::uint32_t,net::kMaxPlayers> report_serials{};
+  std::optional<State> observed;
+  n::Handle observed_handle=0;
+  bool waiting_repair=false;
+  std::uint32_t repair_time=0;
+  bool surface_dirty=true,capture_app_dirty=true;
+  DWORD last_surface_poll=0,last_app_poll=0;
 };
+std::uint32_t g_serial=0;
+std::uint32_t next_serial() { if (!++g_serial) ++g_serial; return g_serial; }
+void set_epoch(Entry& e,std::uint32_t epoch) {
+  if (e.epoch==epoch) return;
+  e.epoch=epoch; e.repair=0; e.have_state=false; e.state={}; e.source={};
+  e.polled_state.reset(); e.observed.reset(); e.observed_handle=0;
+  e.report_serials={}; e.pending_local={}; e.pending_owner={}; e.waiting_repair=false;
+  e.surface_dirty=true;e.last_surface_poll=0;
+}
 
-bool g_hosting = false;
+bool g_hosting = false,g_in_session=false;
+std::deque<n::Handle> g_local_repairs;
+void mark_repair(Entry& e) {
+  if (!++e.repair) ++e.repair;
+  e.pending_owner={}; e.pending_local={}; e.polled_state.reset(); e.have_state=false;
+  e.surface_dirty=true;e.capture_app_dirty=true;
+}
 std::map<std::uint32_t, Entry> g_entries;
+std::map<n::Handle,bool> g_dirty_handles; // game-thread event coalescing; bool also requests appearance
+constexpr DWORD kSurfaceAuditMs=500,kAppearanceAuditMs=10000;
+constexpr unsigned kAuditBudget=4;
 struct Pending {
   n::Handle h;
   WireOp op;
@@ -105,12 +134,11 @@ struct Throttle {
   std::optional<WireOp> waiting;
 };
 std::map<std::tuple<std::uint32_t, std::uint8_t, std::int32_t>, Throttle> g_throttle; // (id, op, a)
-DWORD g_last_poll = 0;
 
 void remember(Entry& e, const WireOp& o) {
   if (o.op == FixCar) { // back to factory: damage and door ops no longer apply
     std::erase_if(e.ops, [](const WireOp& x) { const auto c = slot_of(x).cls; return c == 1 || c == 3 || c == 4; });
-    e.state = State{};
+    // Native state belongs to the sim owner; wait for its repair snapshot.
     return;
   }
   const Slot s = slot_of(o);
@@ -131,11 +159,11 @@ std::vector<std::uint8_t> encode(std::uint32_t id, const Appearance& a) {
   return std::move(w.data());
 }
 
-std::vector<std::uint8_t> encode(std::uint32_t id, const State& s) {
-  net::Writer w;
-  w.put(kMsg).put(std::uint8_t{0}).put(std::uint8_t{kState}).put(id);
-  w.put(s.siren).put(s.taxi).put(s.tyres).put(s.windows).put(s.doors);
-  return std::move(w.data());
+void publish_state(std::uint32_t id,std::uint8_t owner,Entry& e,const State& s,net::Session& net) {
+  e.state=s; e.polled_state=s; e.have_state=true;
+  e.source={}; e.source.id=id; e.source.epoch=e.epoch; e.source.owner=owner;
+  e.source.serial=next_serial(); e.source.time_ms=net::steady_ms(); e.source.repair=e.repair; e.source.surface=s;
+  net.send_game(sync::encode_surface(e.source),true);
 }
 
 std::vector<std::uint8_t> encode(std::uint32_t id, const WireOp& o) {
@@ -259,12 +287,37 @@ void apply_state(n::Vehicle v, const State& prev, const State& s) {
   }
 }
 
+void flush_dirty(sync::EntitySync& ents) {
+  for (const auto& [h,appearance]:g_dirty_handles) {
+    const auto id=ents.id_for_handle(h,sync::EntityType::Vehicle);
+    if (!id) continue;
+    auto& e=g_entries[*id];e.surface_dirty=true;
+    if (appearance) e.capture_app_dirty=true;
+  }
+  g_dirty_handles.clear();
+}
+void observe_breaks(std::uint32_t id,std::uint8_t owner,n::Handle h,Entry& e,const State& native,net::Session& net) {
+  if (e.observed && e.observed_handle==h) {
+    const auto delta=native.broken_since(*e.observed);
+    if (delta.damage()) {
+      e.pending_local.merge_damage(delta);
+      sync::VehicleSurfaceMessage report;
+      report.kind=kDamage;report.id=id;report.epoch=e.epoch;report.owner=owner;
+      report.serial=next_serial();report.repair=e.repair;report.surface=delta;
+      net.send_game(sync::encode_surface(report),true);
+      log::info("Vehicle surface report {} epoch {} serial {} tyres {} windows {} doors {}",id,e.epoch,report.serial,delta.tyres,delta.windows,delta.doors);
+    }
+  }
+  e.observed=native;e.observed_handle=h;
+}
+
 // ---------------------------------------------------------------- capture
 
 bool capture(const Call& c) { return g_hosting && story::is_story_script(c.script); }
 
 // (veh [, a [, b]]): arg indices of the op's a and b, -1 for none; `fa`: float argument.
 void queue(const Call& c, std::uint8_t op, int a = -1, int b = -1, int fa = -1, bool b_is_flag = false) {
+  if (g_in_session) notify_changed(c.arg<n::Handle>(0),op==Colour || op==ExtraColours || op==Livery || op==ExtraOff || op==FixCar);
   if (!capture(c)) return;
   Pending p;
   p.h = c.arg<n::Handle>(0);
@@ -277,6 +330,11 @@ void queue(const Call& c, std::uint8_t op, int a = -1, int b = -1, int fa = -1, 
 
 } // namespace
 
+void notify_changed(n::Vehicle h,bool appearance) {
+  if (!h || !g_in_session) return;
+  if (g_dirty_handles.size()<256 || g_dirty_handles.contains(h)) g_dirty_handles[h]|=appearance;
+}
+
 void register_hooks() {
   using native_hooks::on;
   on(0x1E352CEF, "OPEN_CAR_DOOR", [](const Call& c) { queue(c, OpenDoor, 1); });
@@ -288,7 +346,10 @@ void register_hooks() {
   on(0x2CDF628C, "SMASH_CAR_WINDOW", [](const Call& c) { queue(c, SmashWindow, 1); });
   on(0x690D344F, "BURST_CAR_TYRE", [](const Call& c) { queue(c, BurstTyre, 1); });
   on(0x0FDA7965, "FIX_CAR_TYRE", [](const Call& c) { queue(c, FixTyre, 1); });
-  on(0x3D562F78, "FIX_CAR", [](const Call& c) { queue(c, FixCar); });
+  on(0x3D562F78, "FIX_CAR", [](const Call& c) {
+    if (g_hosting) queue(c,FixCar);
+    else if (g_in_session && g_local_repairs.size()<128) g_local_repairs.push_back(c.arg<n::Handle>(0));
+  });
   on(0x7781290F, "SWITCH_CAR_SIREN", [](const Call& c) { queue(c, Siren, -1, 1, -1, true); });
   on(0x71B81DE7, "FORCE_CAR_LIGHTS", [](const Call& c) { queue(c, ForceLights, 1); });
   // No SET_CAR_LIGHTS_ON: FusionFix lists it with a plain-joaat placeholder hash and this game has no such native.
@@ -302,13 +363,37 @@ void register_hooks() {
   on(0x05966824, "TURN_OFF_VEHICLE_EXTRA", [](const Call& c) { queue(c, ExtraOff, 1, 2, -1, true); });
 }
 
+void collect_damage(bool active,sync::EntitySync& ents,net::Session& net) {
+  if (!active) return;
+  flush_dirty(ents);
+  const auto now=GetTickCount();unsigned budget=kAuditBudget;
+  for (const auto& s:ents.status()) {
+    if (s.type!=sync::EntityType::Vehicle || s.live) continue;
+    const auto epoch=ents.vehicle_epoch(s.id); const auto h=ents.handle_for_id(s.id);
+    if (!epoch || !h || !n::DoesVehicleExist(h)) continue;
+    auto& e=g_entries[s.id]; set_epoch(e,*epoch);
+    if (!e.surface_dirty && now-e.last_surface_poll<kSurfaceAuditMs) continue;
+    if (!budget) continue;
+    --budget;e.last_surface_poll=now;
+    State native;
+    if (!read_state(h,&native)) continue;
+    observe_breaks(s.id,s.sim_owner,h,e,native,net);
+  }
+}
 void tick(bool in_session, bool hosting, sync::EntitySync& ents, net::Session& net) {
+  g_in_session=in_session;
   g_hosting = in_session && hosting;
   if (!in_session) {
-    g_pending.clear();
+    g_pending.clear();g_local_repairs.clear();g_dirty_handles.clear();
     return;
   }
   const DWORD now = GetTickCount();
+  while (!g_local_repairs.empty()) {
+    const auto h=g_local_repairs.front(); g_local_repairs.pop_front();
+    const auto id=ents.id_for_handle(h);
+    if (!id || ents.owner_of(*id)!=std::optional{net.status().my_id}) continue;
+    if (const auto epoch=ents.vehicle_epoch(*id)) { auto& e=g_entries[*id]; set_epoch(e,*epoch); mark_repair(e); }
+  }
 
   // Host: script calls captured since last frame (the vehicles were networked by story::host_tick).
   while (!g_pending.empty()) {
@@ -317,8 +402,11 @@ void tick(bool in_session, bool hosting, sync::EntitySync& ents, net::Session& n
     if (!hosting) continue;
     const auto id = ents.id_for_handle(p.h);
     if (!id) continue;
+    if (p.op.op==FixCar && ents.owner_of(*id)==std::optional{net::kHostId}) {
+      if (const auto epoch=ents.vehicle_epoch(*id)) { auto& e=g_entries[*id]; set_epoch(e,*epoch); mark_repair(e); }
+    }
     Throttle& t = g_throttle[{*id, p.op.op, p.op.a}];
-    if (t.sent_at && t.sent.b == p.op.b && t.sent.f == p.op.f) {
+    if (p.op.op!=FixCar && t.sent_at && t.sent.b == p.op.b && t.sent.f == p.op.f) {
       t.waiting.reset();
       continue;
     }
@@ -339,9 +427,10 @@ void tick(bool in_session, bool hosting, sync::EntitySync& ents, net::Session& n
         net.send_game(encode(id, t.sent), true);
       }
 
-  // Poll at 4 Hz: appearance (host: it is the one who knows) and damage (whoever runs the live copy).
-  const bool poll = now - g_last_poll >= 250;
-  if (poll) g_last_poll = now;
+  // Native events/received state drive work. A bounded slow audit catches engine
+  // collisions, glass-only hits and third-party changes that bypass script hooks.
+  flush_dirty(ents);
+  unsigned audit_budget=kAuditBudget;
   const auto status = ents.status();
   for (const auto& s : status) {
     if (s.type != sync::EntityType::Vehicle) continue;
@@ -349,50 +438,93 @@ void tick(bool in_session, bool hosting, sync::EntitySync& ents, net::Session& n
     if (!h || !n::DoesVehicleExist(h)) continue;
     auto it = g_entries.find(s.id);
     if (it == g_entries.end()) {
-      if (!poll || (!hosting && !s.live)) continue; // followers wait for the host's messages
+      if (!hosting && !s.live) continue; // followers are initialized by receive/observation
       it = g_entries.try_emplace(s.id).first;
     }
     Entry& e = it->second;
+    const auto epoch=ents.vehicle_epoch(s.id);
+    if (!epoch) continue;
+    set_epoch(e,*epoch);
     e.missing_since = 0;
+    const bool poll=now-e.last_surface_poll>=kSurfaceAuditMs;
+    const bool app_poll=hosting && (e.capture_app_dirty || now-e.last_app_poll>=kAppearanceAuditMs);
+    const bool work=e.surface_dirty || poll || app_poll || e.app_dirty || e.applied!=h ||
+        !e.todo.empty() || e.pending_owner.damage() || e.waiting_repair;
+    if (!work || !audit_budget) continue;
+    const bool surface_requested=e.surface_dirty;
+    --audit_budget;e.last_surface_poll=now;e.surface_dirty=false;
+    // Incoming reliable state may arrive AFTER collect_damage ran. Observe any
+    // local breaks before replay, never heal an unreported window/tyre first.
+    if (!s.live) {
+      State before;if (read_state(h,&before)) observe_breaks(s.id,s.sim_owner,h,e,before,net);
+    }
 
-    if (poll && hosting) {
+    if (app_poll) {
+      e.last_app_poll=now;e.capture_app_dirty=false;
       Appearance a;
       if (read_appearance(h, &a) && (!e.polled_app || a != *e.polled_app)) {
         e.polled_app = a, e.app = a;
         net.send_game(encode(s.id, a), true);
       }
     }
-    if (poll && s.live) {
-      State st;
-      if (read_state(h, &st) && (!e.polled_state || st != *e.polled_state)) {
-        // The first read is only a baseline when nothing is wrong with the vehicle yet.
-        const bool first = !e.polled_state;
-        e.polled_state = st, e.state = st;
-        if (!first || st != State{}) net.send_game(encode(s.id, st), true);
-      }
-    }
-
-    // Follower copy: deliver what arrived, or everything if the copy is new or was recreated.
     if (s.live) {
-      e.applied = h, e.applied_state = e.state, e.app_dirty = false, e.todo.clear();
-    } else if (e.applied != h) {
-      e.applied = h;
-      if (!hosting) { // the host's own copy already went through its scripts
-        if (e.app) apply_appearance(h, *e.app);
-        for (const auto& o : e.ops) apply_op(h, o);
-        apply_state(h, State{}, e.state);
-      } else {
-        apply_state(h, State{}, e.state);
+      // Host script commands also apply when another peer owns the physics.
+      if (!hosting) for (const auto& o:e.todo) {
+        apply_op(h,o);
+        if (o.op==FixCar) {
+          mark_repair(e);
+        }
       }
-      e.applied_state = e.state, e.app_dirty = false, e.todo.clear();
+      State before_commit;
+      if (e.polled_state && read_state(h,&before_commit) && e.polled_state->broken_since(before_commit).damage()) mark_repair(e);
+      const bool commit=e.pending_owner.damage();
+      if (commit) {
+        State before;
+        if (read_state(h,&before)) { auto after=before; after.merge_damage(e.pending_owner); apply_state(h,before,after); }
+        e.pending_owner={};
+      }
+      if (poll || surface_requested || commit || !e.have_state) {
+        State st;
+        if (read_state(h,&st) && (!e.polled_state || st!=*e.polled_state || commit)) {
+          if (e.polled_state && e.polled_state->broken_since(st).damage()) if (!++e.repair) ++e.repair;
+          publish_state(s.id,s.sim_owner,e,st,net); // initial healthy state is needed too
+        }
+      }
+      e.applied=h; e.applied_state=e.state; e.app_dirty=false; e.todo.clear();
     } else {
-      if (e.app_dirty && e.app && !hosting) apply_appearance(h, *e.app);
-      e.app_dirty = false;
-      for (const auto& o : e.todo) apply_op(h, o);
-      e.todo.clear();
-      if (e.state != e.applied_state) apply_state(h, e.applied_state, e.state);
-      e.applied_state = e.state;
+      const bool fresh=e.applied!=h;
+      if (!hosting && ((fresh || e.app_dirty) && e.app)) apply_appearance(h,*e.app);
+      if (fresh && !hosting) for (const auto& o:e.ops) apply_op(h,o);
+      for (const auto& o:e.todo) if (o.op!=FixCar) apply_op(h,o);
+      e.todo.clear(); e.app_dirty=false; e.applied=h;
+      if (e.have_state) {
+        // Local pending breaks cannot be healed by an older owner snapshot.
+        e.pending_local.tyres&=static_cast<std::uint8_t>(~e.state.tyres);
+        e.pending_local.windows&=static_cast<std::uint8_t>(~e.state.windows);
+        e.pending_local.doors&=static_cast<std::uint8_t>(~e.state.doors);
+        auto desired=e.state; desired.merge_damage(e.pending_local);
+        State native;
+        if (read_state(h,&native)) {
+          const bool repair=(native.windows&~desired.windows) || (native.doors&~desired.doors);
+          const auto posed=ents.vehicle_pose_time(s.id);
+          if (repair && !e.waiting_repair) { e.waiting_repair=true; e.repair_time=e.source.time_ms; }
+          if (!repair) e.waiting_repair=false;
+          if (!repair || (posed && static_cast<std::int32_t>(*posed-e.repair_time)>=0)) {
+            if (repair) {
+              // FIX_CAR is the confirmed repair API, not an invented crack slider.
+              // Wait for the owner's post-repair HP pose, preserve that HP/engine.
+              const auto hp=n::GetCarHealth(h); const auto engine=n::GetEngineHealth(h);
+              apply_op(h,{FixCar,0,0,0}); n::SetCarHealth(h,hp); n::SetEngineHealth(h,engine);
+              read_state(h,&native); e.waiting_repair=false;
+            }
+            apply_state(h,native,desired); e.applied_state=desired;
+          }
+        }
+      }
     }
+    // Baseline AFTER our native replay: do not echo authoritative breaks back.
+    State baseline;
+    if (read_state(h,&baseline)) { e.observed=baseline; e.observed_handle=h; }
   }
 
   // Forget vehicles that stayed gone.
@@ -407,30 +539,72 @@ void tick(bool in_session, bool hosting, sync::EntitySync& ents, net::Session& n
   }
 }
 
-void on_message(const net::GameMessage& m) {
+void on_message(const net::GameMessage& m,sync::EntitySync& ents,net::Session& net) {
   net::Reader r(m.data);
-  std::uint8_t type, sender, kind;
-  std::uint32_t id;
-  if (!r.get(type) || !r.get(sender) || !r.get(kind) || !r.get(id)) return;
-  const bool from_host = m.from == net::kHostId;
-  if (kind == kAppearance) {
+  std::uint8_t type=0,sender=255,kind=255; std::uint32_t id=0;
+  if (!r.get(type) || !r.get(sender) || !r.get(kind) || !r.get(id) || type!=kMsg || sender!=m.from) return;
+  const auto epoch=ents.vehicle_epoch(id); const auto owner=ents.owner_of(id);
+  if (!epoch || !owner) return; // no phantom IDs/cache allocation from untrusted state
+  const auto status=net.status();
+  const bool connected=m.from==net::kHostId || std::any_of(status.players.begin(),status.players.end(),[&](const auto& p){return p.id==m.from;});
+  if (!connected) return;
+  if (kind==kState || kind==kDamage) {
+    const auto packet=sync::decode_surface(m.data);
+    if (!packet || !sync::surface_authorized(*packet,m.from,*owner,*epoch,connected)) return;
+    auto& e=g_entries[id]; set_epoch(e,*epoch);
+    if (kind==kDamage) {
+      if (*owner!=status.my_id || m.from>=net::kMaxPlayers) return;
+      auto& seen=e.report_serials[m.from];
+      if (seen && !sync::serial_newer(packet->serial,seen)) return;
+      seen=packet->serial;
+      if (packet->repair!=e.repair) {
+        if (e.have_state) net.send_game(sync::encode_surface(e.source),true);
+        return;
+      }
+      e.pending_owner.merge_damage(packet->surface);e.surface_dirty=true;
+      log::info("Vehicle surface accepted {} from #{} epoch {} serial {}",id,m.from,*epoch,packet->serial);
+    } else {
+      if (e.have_state && !sync::serial_newer(packet->serial,e.source.serial)) return;
+      if (packet->repair!=e.repair) {
+        // Classify pre-repair local breaks under the OLD generation before
+        // accepting the new repair baseline; don't resurrect them as fresh damage.
+        const auto h=ents.handle_for_id(id);State before;
+        if (h && n::DoesVehicleExist(h) && read_state(h,&before)) observe_breaks(id,*owner,h,e,before,net);
+        e.pending_local={};
+      }
+      e.repair=packet->repair;e.source=*packet;e.state=packet->surface;e.have_state=true;e.surface_dirty=true;
+    }
+    return;
+  }
+  if (m.from!=net::kHostId) return;
+  if (kind==kAppearance) {
     Appearance a;
-    if (!from_host || !r.get(a.c1) || !r.get(a.c2) || !r.get(a.e1) || !r.get(a.e2) || !r.get(a.livery) ||
-        !r.get(a.extras) || !r.get(a.dirt))
-      return;
-    Entry& e = g_entries[id];
-    e.app = a, e.app_dirty = true;
-  } else if (kind == kState) {
-    State s;
-    if (!r.get(s.siren) || !r.get(s.taxi) || !r.get(s.tyres) || !r.get(s.windows) || !r.get(s.doors)) return;
-    g_entries[id].state = s;
-  } else if (kind == kOp) {
+    if (!r.get(a.c1) || !r.get(a.c2) || !r.get(a.e1) || !r.get(a.e2) || !r.get(a.livery) ||
+        !r.get(a.extras) || !r.get(a.dirt) || r.remaining() || a.dirt>15 || (a.extras&~0x3FEu)) return;
+    auto colour=[](int c){return c>=-1 && c<=255;};
+    if (!colour(a.c1) || !colour(a.c2) || !colour(a.e1) || !colour(a.e2) || a.livery < -1 || a.livery>255) return;
+    auto& e=g_entries[id]; e.app=a; e.app_dirty=true;
+  } else if (kind==kOp) {
     WireOp o;
-    if (!from_host || !r.get(o.op) || !r.get(o.a) || !r.get(o.b) || !r.get(o.f)) return;
-    Entry& e = g_entries[id];
-    remember(e, o);
-    e.todo.push_back(o);
-    if (e.todo.size() > 64) e.todo.erase(e.todo.begin());
+    if (!r.get(o.op) || !r.get(o.a) || !r.get(o.b) || !r.get(o.f) || r.remaining() || !std::isfinite(o.f)) return;
+    bool valid=false;
+    switch (o.op) {
+      case OpenDoor: case ShutDoor: valid=o.a>=0 && o.a<6; break;
+      case ControlDoor: valid=o.a>=0 && o.a<6 && (o.b==0 || o.b==1) && o.f>=0 && o.f<=1; break;
+      case BreakDoor: valid=o.a>=0 && o.a<6 && (o.b==0 || o.b==1); break;
+      case SmashWindow: valid=o.a>=0 && o.a<4; break;
+      case BurstTyre: case FixTyre: valid=o.a>=0 && std::find(std::begin(kTyres),std::end(kTyres),static_cast<std::uint32_t>(o.a))!=std::end(kTyres); break;
+      case CloseAllDoors: case FixCar: valid=true; break;
+      case LockDoors: valid=o.a>=0 && o.a<=10; break;
+      case ForceLights: valid=o.a>=0 && o.a<=2; break;
+      case Siren: case Hazard: case Indicator: case Taxi: case Visible: valid=o.b==0 || o.b==1; break;
+      case Livery: valid=o.a>=-1 && o.a<=255; break;
+      case Colour: case ExtraColours: valid=o.a>=0 && o.a<=255 && o.b>=0 && o.b<=255; break;
+      case ExtraOff: valid=o.a>=1 && o.a<=9 && (o.b==0 || o.b==1); break;
+    }
+    if (!valid) return;
+    auto& e=g_entries[id]; remember(e,o); e.todo.push_back(o);
+    if (e.todo.size()>64) e.todo.erase(e.todo.begin());
   }
 }
 
@@ -438,7 +612,7 @@ void host_on_player_joined(net::Session& net) {
   for (const auto& [id, e] : g_entries) {
     if (e.app) net.send_game(encode(id, *e.app), true);
     for (const auto& o : e.ops) net.send_game(encode(id, o), true);
-    if (e.state != State{}) net.send_game(encode(id, e.state), true);
+    if (e.have_state) net.send_game(sync::encode_surface(e.source),true); // preserve original owner/epoch/serial/time
   }
 }
 
@@ -446,7 +620,8 @@ void clear() {
   g_entries.clear();
   g_throttle.clear();
   g_pending.clear();
-  g_hosting = false;
+  g_hosting = g_in_session = false;
+  g_local_repairs.clear();g_dirty_handles.clear();g_serial=0;
 }
 
 } // namespace ivc::vehicle_props

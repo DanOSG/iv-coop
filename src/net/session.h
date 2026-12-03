@@ -66,6 +66,7 @@ struct GameMessage {
   std::uint8_t from;              // sending player
   std::vector<std::uint8_t> data; // whole packet: [type][sender][payload]
   std::uint32_t arrival_ms;
+  bool reliable = true; // transport metadata only; never serialized
 };
 
 struct SessionEvent {

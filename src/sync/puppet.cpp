@@ -1,6 +1,8 @@
 #include "sync/puppet.h"
 #include "game/weapon_probe.h"
 #include "sync/shot_policy.h"
+#include "sync/downed.h"
+#include "sync/player_motion_policy.h"
 
 #include <windows.h>
 
@@ -21,7 +23,6 @@ constexpr std::uint32_t kUnlockRagdoll = 0x2F2F51E9, kIsPedRagdoll = 0x3E251ADE,
 // Tuning for animated mode.
 constexpr float kSnapDist = 5.0f;       // m of horizontal error before we teleport
 constexpr float kSnapDz = 4.0f;         // m of vertical error before we teleport (floors, falls)
-constexpr float kStillSpeed = 0.5f;     // m/s: below this the remote player is standing
 constexpr std::uint32_t kAnimReleaseMs = 700; // target walking this long ends a held scripted animation
 constexpr float kSettleDist = 0.6f;     // m: standing remote, but we're not on the spot yet
 constexpr float kWalkMax = 2.5f;        // m/s: walk below, run above
@@ -206,6 +207,7 @@ void Puppet::unlock_ragdoll() {
 
 void Puppet::drive(const PlayerState& t, std::uint32_t now_ms) {
   if (!ped_) return;
+  if (t.flags & PlayerState::kDead) {phase_="owner dead";return;}
   if (exit_since_ && n::IsCharInAnyCar(ped_)) { phase_ = "leaving vehicle"; return; }
   if (exit_since_) vehicle_ = entry_vehicle_ = 0, entry_since_ = exit_since_ = 0;
   if (settle_until_ms_ && static_cast<std::int32_t>(GetTickCount() - settle_until_ms_) < 0) {
@@ -246,10 +248,11 @@ void Puppet::drive_animated(const PlayerState& t, std::uint32_t now_ms) {
   }
 
   const float speed = std::hypot(t.vx, t.vy);
+  const float still_speed=replica_still_speed(adopted_); // do not turn slow analogue/crouch walking into stop/start
 
   // A scripted animation owns the ped until the target really walks off.
   if (anim_hold_) {
-    if (speed < kStillSpeed) anim_move_since_ = 0;
+    if (speed < still_speed) anim_move_since_ = 0;
     else if (!anim_move_since_) anim_move_since_ = now_ms ? now_ms : 1;
     if (!anim_hold_ignores_motion_ && anim_move_since_ && now_ms - anim_move_since_ >= kAnimReleaseMs) {
       hold_scripted_anim(false);
@@ -260,13 +263,15 @@ void Puppet::drive_animated(const PlayerState& t, std::uint32_t now_ms) {
   }
 
   // Standing with a gun up: the aim task (apply_combat) owns the ped; don't fight it.
-  if ((t.flags & PlayerState::kAiming) && t.weapon && speed < kStillSpeed && error_m_ < kSettleDist) {
+  if ((t.flags & PlayerState::kAiming) && t.weapon && speed < still_speed && error_m_ < kSettleDist) {
+    motor_history_=false;motor_ratio_=1;
     phase_ = "aiming";
     return;
   }
 
   // --- remote player is standing still ---
-  if (speed < kStillSpeed) {
+  if (speed < still_speed) {
+    motor_history_=false;motor_ratio_=1;
     n::SetCharMoveAnimSpeedMultiplier(ped_, 1.0f);
     if (error_m_ > kSettleDist) {
       // Walk the last bit onto their spot.
@@ -277,7 +282,15 @@ void Puppet::drive_animated(const PlayerState& t, std::uint32_t now_ms) {
       phase_ = "settling";
       return;
     }
-    if (action_ != Action::Standing || angle_diff(t.heading, last_heading_) > kTurnThresholdDeg) {
+    if (!adopted_ && (t.flags&PlayerState::kDucking)) {
+      // Do not repeatedly destroy duck locomotion just to turn a stationary
+      // crouching player by a few degrees. End our old movement once only.
+      if (action_!=Action::Standing) n::ClearCharTasks(ped_);
+      if (action_!=Action::Standing || angle_diff(t.heading,last_heading_)>3.0f) {
+        n::SetCharHeading(ped_,t.heading);last_heading_=t.heading;
+      }
+      action_=Action::Standing;
+    } else if (action_ != Action::Standing || angle_diff(t.heading, last_heading_) > (adopted_ ? kTurnThresholdDeg : 3.0f)) {
       n::ClearCharTasks(ped_);
       n::TaskAchieveHeading(ped_, t.heading);
       action_ = Action::Standing, last_heading_ = t.heading;
@@ -288,10 +301,15 @@ void Puppet::drive_animated(const PlayerState& t, std::uint32_t now_ms) {
 
   // --- remote player is moving: pick the gait from their speed ---
   n::MoveState ms = speed < kWalkMax ? n::MoveState::Walk : speed < kRunMax ? n::MoveState::Run : n::MoveState::Sprint;
-  if (error_m_ > kCatchUpDist && ms != n::MoveState::Sprint) ms = faster(ms);
+  if (!adopted_ && t.render_gait>=1 && t.render_gait<=3)
+    ms=t.render_gait==1 ? n::MoveState::Walk : t.render_gait==2 ? n::MoveState::Run : n::MoveState::Sprint;
+  if (!adopted_ && (t.flags&PlayerState::kDucking)) ms=n::MoveState::Walk;
+  else if (error_m_ > kCatchUpDist && ms != n::MoveState::Sprint) ms = faster(ms);
 
   // Aim ahead along their velocity, so the task never runs out before we refresh it.
-  const n::Vector3 goal{t.x + t.vx * kLeadSeconds, t.y + t.vy * kLeadSeconds, t.z};
+  const float lead=adopted_ ? kLeadSeconds : player_lookahead_m(speed,false)/speed;
+  const n::Vector3 goal{t.x + t.vx * lead, t.y + t.vy * lead, t.z};
+  const bool continuing=action_==Action::Moving && ms==move_;
   const float goal_moved = std::hypot(goal.x - last_goal_.x, goal.y - last_goal_.y);
   // Every reissue restarts the task (and, for the aiming one, its aim-up animation), so the
   // aiming variant aims further ahead and is refreshed much less eagerly.
@@ -303,7 +321,8 @@ void Puppet::drive_animated(const PlayerState& t, std::uint32_t now_ms) {
   if (action_ != Action::Moving || ms != move_ || goal_moved > regoal || now_ms - last_issue_ms_ > reissue ||
       aiming != moving_aimed_ || (aiming && aim_moved > 3.0f)) {
     if (aiming) { // gun up while moving: walk/run and aim at their aim point at the same time
-      const n::Vector3 far_goal{t.x + t.vx * 1.5f, t.y + t.vy * 1.5f, t.z};
+      const float aim_lead=adopted_ ? 1.5f : player_lookahead_m(speed,true)/speed;
+      const n::Vector3 far_goal{t.x + t.vx * aim_lead, t.y + t.vy * aim_lead, t.z};
       n::TaskGoToCoordWhileAiming(ped_, far_goal, ms, aim);
       last_aim_ = aim;
     } else {
@@ -315,7 +334,20 @@ void Puppet::drive_animated(const PlayerState& t, std::uint32_t now_ms) {
   // Fine speed match: hurry if the true position is ahead of us along the direction of
   // travel, ease off if we've overtaken it.
   const float along = (dx * t.vx + dy * t.vy) / speed;
-  n::SetCharMoveAnimSpeedMultiplier(ped_, std::clamp(1.0f + along * 0.15f, 0.8f, 1.3f));
+  if (adopted_) n::SetCharMoveAnimSpeedMultiplier(ped_,std::clamp(1.0f+along*0.15f,0.8f,1.3f));
+  else {
+    if (!continuing || !motor_history_) {
+      motor_history_=false;
+      motor_ratio_=player_motor_start(speed,ms==n::MoveState::Walk ? 1.5f : ms==n::MoveState::Run ? 3.5f : 6.5f);
+    }
+    const float dt=static_cast<float>(now_ms-motor_time_)/1000.0f;
+    if (motor_history_ && dt>0) {
+      const float observed=((cur.x-motor_position_.x)*t.vx+(cur.y-motor_position_.y)*t.vy)/(speed*dt);
+      motor_ratio_=player_motor_step(motor_ratio_,speed,along,observed,dt);
+    }
+    motor_position_=cur;motor_time_=now_ms;motor_history_=true;
+    n::SetCharMoveAnimSpeedMultiplier(ped_,motor_ratio_);
+  }
 
   phase_ = ms == n::MoveState::Walk ? "walking" : ms == n::MoveState::Run ? "running" : "sprinting";
 }
@@ -353,9 +385,7 @@ bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat, bool committed) {
     }
   }
   const auto now = GetTickCount();
-  if (animated_ && !adopted_) {
-    const auto at = n::GetCharCoordinates(ped_), to = n::GetCarCoordinates(vehicle);
-    const float d = std::hypot(at.x - to.x, at.y - to.y, at.z - to.z);
+  if (animated_ && !adopted_ && !committed) {
     if (entry_vehicle_ != vehicle || entry_seat_ != seat) {
       entry_vehicle_ = vehicle, entry_seat_ = seat, entry_since_ = now, exit_since_ = 0;
       n::ClearCharTasks(ped_);
@@ -365,12 +395,10 @@ bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat, bool committed) {
       else n::invoke(0x0A2C70AF /* TASK_ENTER_CAR_AS_PASSENGER */, ped_, vehicle, 6000u, static_cast<std::uint32_t>(seat));
       action_ = Action::None;
     }
-    // Reservation starts the same animation before commit arrives. Moving cars
-    // and late joiners need a bounded correction, never an indefinite walk behind.
-    if (!committed || (d < 12.0f && now - entry_since_ < (n::GetCarSpeed(vehicle) > 2.0f ? 1500u : 6000u))) {
-      phase_ = seat < 0 ? "entering driver seat" : "entering passenger seat";
-      return false;
-    }
+    // Reservation animates entry. A matching authoritative COMMIT means the
+    // owner is ALREADY seated: never replay another 1.5/6 seconds of entry.
+    phase_ = seat < 0 ? "entering driver seat" : "entering passenger seat";
+    return false;
   }
   if (!animated_) {
     // Frozen puppets can't be seated; thaw first.
@@ -473,11 +501,10 @@ void Puppet::apply_combat(const PlayerState& s, std::uint32_t now_ms) {
   if (s.flags & PlayerState::kDead) {
     weapon_probe::discard_replica_shots(ped_);
     driveby_task_=false; // never clear a corpse's death/ragdoll task
-    if (!dead_) {
+    if (!dead_ || (n::DoesCharExist(ped_) && !n::IsCharDead(ped_))) {
       unlock_ragdoll(); // a death falls like one
-      n::SetCharHealth(ped_, 0);
-      dead_ = true;
-      phase_ = "dead";
+      dead_ = downed::replica_owner_death(ped_);
+      phase_ = dead_ ? "dead" : "owner death pending";
     }
     return;
   }
@@ -562,13 +589,22 @@ void Puppet::apply_combat(const PlayerState& s, std::uint32_t now_ms) {
   // moving, drive() already uses the move-while-aiming task.
   // Long task, refreshed only when it's about to run out or the aim point really moved
   // (reissuing restarts the aim-up animation, which reads as jitter).
-  const bool standing = std::hypot(s.vx, s.vy) < kStillSpeed;
+  // Must match drive_animated: otherwise slow crouch movement installs a
+  // move task there and replaces it with a stationary aim task here EVERY frame.
+  const bool standing = replica_standing(s.vx,s.vy,adopted_);
   const float aim_moved = std::hypot(aim.x - last_aim_.x, aim.y - last_aim_.y, aim.z - last_aim_.z);
   if ((s.flags & PlayerState::kAiming) && weapon_ && !vehicle_ && standing && !down &&
       (action_ != Action::Aiming || now_ms - last_aim_ms_ > 2500 || aim_moved > 2.0f)) {
     n::TaskAimGunAtCoord(ped_, aim, 3000);
     last_aim_ms_ = now_ms, last_aim_ = aim;
     action_ = Action::Aiming;
+  }
+  // Stance is reconciled AFTER movement/weapon/aim tasks, never immediately
+  // before a task reset that can undo it. Respect body/seat/downed ownership.
+  if (!adopted_ && !down && !seated && !mirroring_ragdoll_ && !(s.flags&PlayerState::kDowned) &&
+      (!settle_until_ms_ || static_cast<std::int32_t>(GetTickCount()-settle_until_ms_)>=0)) {
+    const bool duck=(s.flags&PlayerState::kDucking)!=0;
+    if (n::invoke<bool>(0x495D6021,ped_)!=duck) n::invoke(0x64302F16,ped_,duck);
   }
 }
 

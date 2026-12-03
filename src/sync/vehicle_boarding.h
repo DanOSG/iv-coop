@@ -36,7 +36,8 @@ class VehicleBoarding {
   EntryLatch latch_;
   SeatClaim pending_;
   std::uint32_t next_request_ = 0, pending_since_ = 0, outside_since_ = 0, cooldown_until_ = 0;
-  bool animate_ = false, task_started_ = false, commit_sent_ = false, release_sent_ = false;
+  bool animate_ = false, task_started_ = false, commit_sent_ = false;
+  SeatReleaseGate release_gate_;
   bool blocked_entry_ = false, protected_local_ = false, hold_exit_ = false;
   natives::Ped protected_ped_ = 0;
 };

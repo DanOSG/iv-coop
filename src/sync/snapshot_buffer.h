@@ -12,6 +12,7 @@
 //   static S extrapolate(const S& s, float seconds);
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -22,6 +23,8 @@ namespace ivc::sync {
 template <class S>
 class SnapshotBuffer {
  public:
+  using Interpolator = S (*)(const S&,const S&,float);
+  Interpolator interpolate = nullptr; // optional per-entity curve; other streams are unchanged
   std::uint32_t delay_ms = 100;
   std::uint32_t max_extrapolate_ms = 250;
   std::uint32_t offset_window_ms = 2000;
@@ -54,10 +57,18 @@ class SnapshotBuffer {
   std::optional<S> sample(std::uint32_t local_now_ms) {
     if (buf_.empty() || !have_offset_) return std::nullopt;
     // Glide toward the target offset so window changes never make the timeline jump.
-    smoothed_offset_ += (static_cast<float>(target_offset_) - smoothed_offset_) * 0.05f;
+    const auto elapsed = have_sample_ ? std::min<std::uint32_t>(local_now_ms - last_sample_ms_, 250) : 0;
+    const float alpha = 1.0f - std::pow(0.95f, static_cast<float>(elapsed) * 0.06f);
+    smoothed_offset_ += (static_cast<float>(target_offset_) - smoothed_offset_) * alpha;
     stats_.offset_ms = static_cast<std::int32_t>(smoothed_offset_);
 
-    const std::uint32_t t = local_now_ms - static_cast<std::uint32_t>(stats_.offset_ms) - delay_ms;
+    std::uint32_t t = local_now_ms - static_cast<std::uint32_t>(stats_.offset_ms) - delay_ms;
+    // Clock-offset window changes may slow/hold playout, but must never reverse
+    // a moving car along its path. Comparisons also survive uint32 clock wrap.
+    if (have_sample_ && static_cast<std::int32_t>(t - last_playout_ms_) < 0) t = last_playout_ms_;
+    last_sample_ms_ = local_now_ms;
+    last_playout_ms_ = t;
+    have_sample_ = true;
     while (buf_.size() > 2 && static_cast<std::int32_t>(t - buf_[1].time_ms) > 0) buf_.pop_front();
 
     if (static_cast<std::int32_t>(t - buf_.front().time_ms) <= 0) return buf_.front();
@@ -68,31 +79,46 @@ class SnapshotBuffer {
         const float span = static_cast<float>(b.time_ms - a.time_ms);
         const float k = span > 0 ? static_cast<float>(t - a.time_ms) / span : 1.0f;
         ++stats_.interpolated;
-        return S::lerp(a, b, k);
+        return interpolate ? interpolate(a,b,k) : S::lerp(a, b, k);
       }
     }
     // Render time is past our newest snapshot: extrapolate briefly.
     const S& last = buf_.back();
-    const float dt = static_cast<float>(std::min(t - last.time_ms, max_extrapolate_ms)) / 1000.0f;
+    const auto age=t-last.time_ms;
+    const float dt = static_cast<float>(std::min(age, max_extrapolate_ms)) / 1000.0f;
     ++stats_.extrapolated;
-    return S::extrapolate(last, dt);
+    if constexpr (requires { S::extrapolate(last,last,dt,true); }) {
+      if (buf_.size()>1) return S::extrapolate(buf_[buf_.size()-2],last,dt,age>max_extrapolate_ms);
+      return S::extrapolate(last,dt,age>max_extrapolate_ms);
+    } else if constexpr (requires { S::extrapolate(last,dt,true); })
+      return S::extrapolate(last,dt,age>max_extrapolate_ms);
+    else return S::extrapolate(last, dt);
   }
 
   void clear() {
     buf_.clear();
     offsets_.clear();
-    have_offset_ = false;
+    have_offset_ = have_sample_ = false;
+    last_sample_ms_ = last_playout_ms_ = last_arrival_ms_ = 0;
     stats_ = {};
   }
   std::size_t buffered() const { return buf_.size(); }
   const Stats& stats() const { return stats_; }
+  // Accepted packet cadence over the same recent arrival window as clock sync.
+  // Consumers must display packet age too: a stopped stream retains its old rate.
+  float receive_hz() const {
+    if (offsets_.size() < 2) return 0;
+    const auto span = offsets_.back().first - offsets_.front().first;
+    return span ? static_cast<float>(offsets_.size()-1)*1000.0f/static_cast<float>(span) : 0;
+  }
   // Local arrival time of the newest snapshot (0 if none yet).
   std::uint32_t last_arrival_ms() const { return last_arrival_ms_; }
 
  private:
   std::deque<S> buf_;
   std::deque<std::pair<std::uint32_t, std::int32_t>> offsets_;
-  bool have_offset_ = false;
+  bool have_offset_ = false, have_sample_ = false;
+  std::uint32_t last_sample_ms_ = 0, last_playout_ms_ = 0;
   std::int32_t target_offset_ = 0;
   float smoothed_offset_ = 0;
   std::uint32_t last_arrival_ms_ = 0;

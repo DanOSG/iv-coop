@@ -32,6 +32,8 @@ struct RemoteVehicleStatus {
   float gain; // physics-follow: learned velocity change per requested m/s (1 = impulse)
   bool blocked;
   float steer;
+  bool traffic_playback=false;
+  std::uint32_t traffic_rebases=0;
 };
 
 class VehicleSync {

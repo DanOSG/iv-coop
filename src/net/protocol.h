@@ -22,7 +22,18 @@ namespace ivc::net {
 // 7 (DPatch 2): unified vehicle entities, authority epochs and reliable seat arbitration.
 // 8 (DPatch 4): replicated story/police classification and reliable NPC hit authority.
 // 9 (DPatch 5): actor-specific wanted/revisions and extended vehicle/combat state.
-inline constexpr std::uint16_t kProtocolVersion = 9;
+// 10 (DPatch 8): distant population/resource contract; old clients lack pool
+// guards and must not accept the expanded registry. Payload layouts unchanged.
+// 11 (DPatch 9): atomic NPC health/hit acknowledgements and extended vehicle state.
+// 12 (DPatch 10): local inventory + safe lifecycle inbox/read-only reference contract.
+// Payloads unchanged; do not mix the unsafe DPatch9 authority behavior.
+// 13 (DPatch 11): source discovery/commit contract; do not mix eager-publishing hosts.
+// 14 (DPatch 12): police ROAD vehicle classification/priority/curved follower contract.
+// 15 (DPatch 13): guarded outer-AI inputs, coherent player timeline/stance/death contract.
+// 16 (DPatch 14): task/stance ordering and idempotent native visual/physics application.
+// 17 (DPatch 15): sparse ambient police only, local ordinary population, bounded native application.
+// 18 (DPatch 16): unified checked DRIVER-based police classifier; reject crash-prone DP15 hosts.
+inline constexpr std::uint16_t kProtocolVersion = 20; // DPatch18 session traffic budget and damage handoff ceilings
 
 // Message types >= kFirstGameMsg are "game messages": [type][sender id][payload]. The
 // session layer doesn't interpret them; the host stamps the sender id and relays them to
@@ -129,11 +140,12 @@ inline std::vector<std::uint8_t> encode_state(std::uint8_t id, const sync::Playe
 }
 
 inline bool decode_state(Reader& r, std::uint8_t& id, sync::PlayerState& s) {
+  s.render_gait=0; // derived renderer metadata never comes from the wire
   r.get(id), r.get(s.seq), r.get(s.time_ms), r.get(s.x), r.get(s.y), r.get(s.z), r.get(s.vx), r.get(s.vy);
   r.get(s.vz), r.get(s.heading), r.get(s.model), r.get(s.in_vehicle), r.get(s.vehicle_id), r.get(s.seat);
   r.get(s.health), r.get(s.armour), r.get(s.weapon), r.get(s.shots), r.get(s.ax), r.get(s.ay), r.get(s.az);
   r.get(s.flags), r.get(s.wanted), r.get(s.drawable), r.get(s.texture);
-  return r.ok();
+  return r.ok() && s.valid();
 }
 
 inline std::vector<std::uint8_t> encode_vehicle(std::uint8_t id, const sync::VehicleState& v) {

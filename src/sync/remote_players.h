@@ -18,7 +18,9 @@ struct Settings {
   std::string join_address = "127.0.0.1";
   std::uint16_t port = 41300;
   std::string bind_address = "0.0.0.0";
-  std::uint32_t send_hz = 30;
+  std::uint32_t send_hz = 10;
+  std::uint32_t realtime_hz = 20; // players/player-used cars; sparse ambient capped separately
+  std::uint32_t realtime_interp_ms = 100;
   std::uint32_t interp_delay_ms = 100;
   std::string puppet_model = "M_Y_MULTIPLAYER";
   bool animated_puppets = true;
@@ -57,6 +59,8 @@ struct Status {
   bool recording = false;
   std::uint32_t recording_ms = 0;
   unsigned story_messages = 0;
+  float state_enqueue_hz = 0, state_receive_hz = 0, game_tick_hz = 0;
+  std::uint32_t max_tick_gap_ms = 0, last_game_tick_ms = 0;
 };
 
 void configure(const Settings& s);

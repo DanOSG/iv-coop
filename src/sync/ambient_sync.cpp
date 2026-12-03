@@ -8,53 +8,44 @@
 #include "core/log.h"
 #include "game/population_pool.h"
 #include "sync/police_sync.h"
+#include "sync/police_vehicle_native.h"
+#include "sync/session_settings.h"
+#include "sync/discovery_commit.h"
+#include "sync/streaming_policy.h"
 
 namespace ivc::sync::ambient {
 namespace n = natives;
 namespace {
 
-// DPatch 2: bounded host-authoritative shared population, not a second local city.
-constexpr float kRegisterM = 70.0f;
-constexpr float kReleaseM = 110.0f;
-constexpr float kPartnerMaxM = 140.0f;
-constexpr std::size_t kMaxPeds = 64, kMaxCars = 32;
-constexpr std::uint32_t kScanMs = 150;
-constexpr int kMaxNewPerScan = 16;
-constexpr int kPedTries = 32, kCarTries = 24;
+// Existing host entities, recipient-centred union rather than a70m overlap.
+constexpr float kRegisterM = streaming::vehicle_enter_m;
+constexpr std::size_t kMaxPeds = streaming::max_peds;
+constexpr std::uint32_t kScanMs = 250;
+constexpr int kMaxNewPerScan = 4;
+constexpr int kCarTries = 24;
 
-// Stop independent generation near the host. Existing ordinary local entities in
-// the shared overlap are removed safely, including on-screen duplicates.
-constexpr float kThinOnM = 130.0f, kThinOffM = 155.0f;
-constexpr float kThinDensity = 0.0f;
-constexpr int kMaxDeletesPerScan = 16;
-
-constexpr std::uint32_t kGetRandomCharInAreaOffsetNoSave = 0x6ED17CF8, kGetRandomCarInSphereNoSave = 0x0A7E36E5,
+constexpr std::uint32_t kGetRandomCarInSphereNoSave = 0x0A7E36E5,
                         kIsPedAMissionPed = 0x05801768, kIsCarAMissionCar = 0x7A422E14,
-                        kIsThisPedAPlayer = 0x37C85316, kIsCarDead = 0x2AAB340A,
-                        kMarkCarNoLongerNeeded = 0x20C76FD1,
-                        kMarkCharNoLongerNeeded = 0x0B774604, kSetPedDensity = 0x540F2DF7,
-                        kSetCarDensity = 0x0AA73A12, kSetRandomCarDensity = 0x073505E0,
-                        kSetParkedCarDensity = 0x010C7044;
+                        kIsThisPedAPlayer = 0x37C85316, kIsCarDead = 0x2AAB340A;
 
 struct Tracked {
   EntityType type;
   n::Handle handle;
+  bool police=false;
+  bool pedestrian=false; // admitted as an ordinary walker, not a crew member
 };
 
 std::map<std::uint32_t, Tracked> g_tracked; // host: ambient entities we registered
 std::uint32_t g_last_scan = 0;
-bool g_thinning = false;
+PedDiscoveryCommit<256> g_ped_discovery;
+std::uint64_t g_host_frame=0, g_discovered=0, g_committed=0, g_vanished=0, g_model_changed=0, g_ineligible=0, g_outside=0;
+std::uint32_t g_discovery_report=0;
 constexpr std::uint32_t kReconnectGraceMs = 30000;
 std::uint32_t g_last_partner_seen = 0;
 bool g_had_partner = false, g_reconnect_grace = false;
 
 float dist(const n::Vector3& a, const n::Vector3& b) { return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z); }
 
-n::Ped random_ped(const n::Vector3& c, float half) {
-  n::Ped p = 0;
-  n::invoke(kGetRandomCharInAreaOffsetNoSave, c.x, c.y, c.z, half, half, half, &p);
-  return p;
-}
 n::Vehicle random_car(const n::Vector3& c, float radius) {
   n::Vehicle v = 0;
   n::invoke(kGetRandomCarInSphereNoSave, c.x, c.y, c.z, radius, 0u, false, &v);
@@ -70,6 +61,12 @@ struct Ctx {
 
 Ctx make_ctx(EntitySync& ents, const std::vector<PlayerPos>& players) {
   Ctx c{ents, players, {}, {}};
+  // capture_ped may be a cinematic stand-in: also protect the actual native hero.
+  const auto native_me = n::GetPlayerChar(n::GetPlayerId());
+  if (native_me && n::DoesCharExist(native_me)) {
+    c.player_peds.insert(native_me);
+    if (n::IsCharInAnyCar(native_me)) c.player_cars.insert(n::StoreCarCharIsInNoSave(native_me));
+  }
   for (const PlayerPos& p : players) {
     const n::Ped ped = ents.player_ped ? ents.player_ped(p.id) : 0;
     if (!ped || !n::DoesCharExist(ped)) continue;
@@ -85,25 +82,44 @@ Ctx make_ctx(EntitySync& ents, const std::vector<PlayerPos>& players) {
 }
 
 // An ordinary city ped that nothing else owns.
-bool free_ped(const Ctx& c, n::Ped p) {
-  if (!p || !n::DoesCharExist(p) || n::IsCharDead(p)) return false;
+bool free_ped(const Ctx& c, n::Ped p, bool include_dead = false) {
+  if (!p || !n::DoesCharExist(p) || (!include_dead && n::IsCharDead(p))) return false;
   if (c.player_peds.contains(p) || n::invoke<bool>(kIsThisPedAPlayer, p) || n::invoke<bool>(kIsPedAMissionPed, p)) return false;
   return !c.ents.id_for_handle(p, EntityType::Ped);
 }
 bool free_car(const Ctx& c, n::Vehicle v) {
   if (!v || !n::DoesVehicleExist(v) || n::invoke<bool>(kIsCarDead, v)) return false;
-  if (c.player_cars.contains(v) || n::invoke<bool>(kIsCarAMissionCar, v)) return false;
+  if (c.player_cars.contains(v) || c.ents.vehicle_registration_pending(v) ||
+      n::invoke<bool>(kIsCarAMissionCar, v)) return false;
   return !c.ents.id_for_handle(v, EntityType::Vehicle);
 }
 
-void release(Ctx& c, net::Session& net, std::uint32_t id, const Tracked& t, const char* why) {
-  n::Handle h = c.ents.host_release(id, net);
-  if (!h) return;
-  if (t.type == EntityType::Ped)
-    n::invoke(kMarkCharNoLongerNeeded, &h); // the engine may clean it up again
-  else
-    n::invoke(kMarkCarNoLongerNeeded, &h);
-  log::info("Ambient {} released ({})", id, why);
+bool police_ped(n::Ped ped) {
+  if (!ped || !n::DoesCharExist(ped)) return false;
+  std::uint32_t type=0;n::invoke(0x18F477E1,ped,&type);return type==6;
+}
+bool selected_ped(const Ctx& c,n::Ped ped) {
+  if (!ped || !n::DoesCharExist(ped)) return false;
+  if (police_ped(ped)) return true;
+  if (!n::IsCharInAnyCar(ped)) return true; // bounded ordinary foot cohort, rechecked before publication
+  const auto car=c.ents.id_for_handle(n::StoreCarCharIsInNoSave(ped),EntityType::Vehicle);
+  return streaming::select_ped(false,car && g_tracked.contains(*car)); // crew of <=8 selected police cars only
+}
+bool selected_car(n::Vehicle car,bool& police) {
+  if (!car || !n::DoesVehicleExist(car)) return false;
+  const auto model=n::GetCarModel(car);
+  PoliceVehicleNativeApi api;
+  if (!api.road_model(model)) return false;
+  police=police_road_vehicle(car,model);
+  if (police) return streaming::select_car(true,n::IsCarSirenOn(car),n::GetCarSpeed(car));
+  const auto driver=api.driver(car);
+  return streaming::traffic_candidate(true,driver && api.ped_exists(driver) && !n::IsCharDead(driver));
+}
+
+void release(Ctx& c, net::Session& net, std::uint32_t id, const Tracked&, const char* why) {
+  // We borrowed ambient population; we never owned its mission cleanup entry.
+  // Restore host HP and release NETWORK interest, not native AI/handle ownership.
+  if (c.ents.host_release(id,net)) log::info("Ambient {} released ({})",id,why);
 }
 
 void release_all(Ctx& c, net::Session& net) {
@@ -111,12 +127,6 @@ void release_all(Ctx& c, net::Session& net) {
   g_tracked.clear();
 }
 
-void set_density(float f) {
-  n::invoke(kSetPedDensity, f);
-  n::invoke(kSetCarDensity, f);
-  n::invoke(kSetRandomCarDensity, f);
-  n::invoke(kSetParkedCarDensity, f);
-}
 
 // ---------------------------------------------------------------- host
 
@@ -126,12 +136,43 @@ std::size_t count_of(EntityType t) {
   return k;
 }
 
-bool track(Ctx& c, net::Session& net, n::Handle h, EntityType type, std::uint32_t model) {
+bool track(Ctx& c, net::Session& net, n::Handle h, EntityType type, std::uint32_t model,bool police=false) {
+  if (type==EntityType::Ped) {
+    const bool added=g_ped_discovery.observe(h,model,g_host_frame);
+    if (added) ++g_discovered;
+    return added;
+  }
   if (const auto id = c.ents.host_register(h, type, model, net, /*pinned=*/false, /*ambient=*/true)) {
-    g_tracked[*id] = {type, h};
+    g_tracked[*id] = {type,h,police};
     return true;
   }
   return false;
+}
+
+void commit_ped_discovery(Ctx& c,std::uint8_t my_id,net::Session& net) {
+  g_ped_discovery.flush(g_host_frame,[&](const auto& p) {
+    // Never rebind a recycled pool slot by pointer/model. Recheck the ORIGINAL
+    // generation-bearing handle before any native mutation or public ID exists.
+    if (!n::DoesCharExist(p.handle)) {++g_vanished;return true;}
+    if (n::GetCharModel(p.handle)!=p.model) {++g_model_changed;return true;}
+    if (!free_ped(c,p.handle) || !selected_ped(c,p.handle)) {++g_ineligible;return true;}
+    const bool seated=n::IsCharInAnyCar(p.handle);
+    const auto at=n::GetCharCoordinates(p.handle);
+    float nearest=1e9f;
+    for (const auto& player:c.players) if (player.id!=my_id) nearest=std::min(nearest,dist(at,player.pos));
+    const bool linked=seated && c.ents.id_for_handle(n::StoreCarCharIsInNoSave(p.handle),EntityType::Vehicle).has_value();
+    // Occupants follow their ALREADY shared car (including its 600/800m
+    // hysteresis/retained story lifetime), not the shorter foot-ped radius.
+    if (!linked && !streaming::interested(nearest,seated,false)) {++g_outside;return true;}
+    if (seated && !linked) return false;
+    if (count_of(EntityType::Ped)>=kMaxPeds) return false; // LIVE backpressure, not deletion
+    const bool cop=police_ped(p.handle),walker=!seated && !cop;
+    if(walker && std::count_if(g_tracked.begin(),g_tracked.end(),[](const auto& t){return t.second.pedestrian;})>=8) return true;
+    if (const auto id=c.ents.host_register(p.handle,EntityType::Ped,p.model,net,false,true)) {
+      g_tracked[*id]={EntityType::Ped,p.handle,cop,walker}; ++g_committed;return true;
+    }
+    return false;
+  });
 }
 
 bool shareable_occupants(const Ctx& c, n::Vehicle car) {
@@ -154,149 +195,118 @@ void track_occupants(Ctx& c, net::Session& net, n::Vehicle car, int& added) {
 }
 
 void host_scan(Ctx& c, std::uint8_t my_id, net::Session& net) {
-  const PlayerPos* host = nullptr;
-  for (const PlayerPos& p : c.players)
-    if (p.id == my_id) host = &p;
-  if (!host) return;
-
-  // Release what is no longer near two players (or vanished from the world).
+  auto recipient_distance = [&](const n::Vector3& at) {
+    float nearest=1e9f;
+    for (const auto& p:c.players) if (p.id!=my_id) nearest=std::min(nearest,dist(at,p.pos));
+    return nearest;
+  };
   std::map<std::uint32_t, EntityStatus> st;
-  for (const EntityStatus& s : c.ents.status()) st[s.id] = s;
-  for (auto it = g_tracked.begin(); it != g_tracked.end();) {
-    if (c.ents.retained_entity(it->first)) {
-      log::info("Ambient {} promoted to persistent player vehicle/occupant", it->first);
-      it = g_tracked.erase(it); // registry keeps the SAME entity, not a despawn/respawn
-      continue;
-    }
-    const auto s = st.find(it->first);
-    const char* why = nullptr;
-    if (s == st.end() || !c.ents.handle_for_id(it->first)) {
-      why = "gone";
-    } else {
-      int near_players = 0;
-      for (const PlayerPos& p : c.players) near_players += dist({s->second.x, s->second.y, s->second.z}, p.pos) < kReleaseM;
-      if (near_players < 2 && !g_reconnect_grace) why = "no longer near two players";
-    }
-    if (why) {
-      if (s != st.end()) release(c, net, it->first, it->second, why);
-      else log::info("Ambient {} dropped (entity gone)", it->first);
-      it = g_tracked.erase(it);
-    } else {
-      ++it;
-    }
-  }
-
-  // Register new ones in the overlap of the host and each nearby partner.
-  int added = 0;
-  for (const PlayerPos& partner : c.players) {
-    if (partner.id == my_id || added >= kMaxNewPerScan) continue;
-    if (dist(host->pos, partner.pos) > kPartnerMaxM) continue;
-    const n::Vector3 mid{(host->pos.x + partner.pos.x) / 2, (host->pos.y + partner.pos.y) / 2,
-                         (host->pos.z + partner.pos.z) / 2};
-    auto in_zone = [&](const n::Vector3& p) {
-      if (dist(p, host->pos) > kRegisterM) return false;
-      for (const PlayerPos& q : c.players)
-        if (q.id != my_id && dist(p, q.pos) <= kRegisterM) return true;
-      return false;
-    };
-    // Native random searches reject grouped peds, so police squads never reached
-    // the old registry. Enumerate allocated peds on the script thread instead,
-    // prioritising police and preserving every script-owned/player occupant.
-    const auto peds = population::peds();
-    for (int police_pass = 1; police_pass >= 0; --police_pass) for (const auto ped : peds) {
-      if (added >= kMaxNewPerScan) break;
-      if (!free_ped(c, ped) || !in_zone(n::GetCharCoordinates(ped))) continue;
-      std::uint32_t type = 0;
-      n::invoke(0x18F477E1 /* GET_PED_TYPE */, ped, &type);
-      if ((type == 6) != (police_pass != 0)) continue;
-      const auto limit = type == 6 ? kMaxPeds + 32 : kMaxPeds;
-      if (count_of(EntityType::Ped) >= limit) continue;
-      if (n::IsCharInAnyCar(ped)) {
-        const auto car = n::StoreCarCharIsInNoSave(ped);
-        if (!c.ents.id_for_handle(car, EntityType::Vehicle)) {
-          if (!car || !n::DoesVehicleExist(car) || !shareable_occupants(c, car) ||
-              count_of(EntityType::Vehicle) >= kMaxCars + (type == 6 ? 16 : 0)) continue;
-          if (!free_car(c, car)) continue; // unknown mission cars are protected too
-          if (!track(c, net, car, EntityType::Vehicle, n::GetCarModel(car))) continue;
-          ++added;
-        }
+  for (const auto& s:c.ents.status()) st[s.id]=s;
+  for (auto it=g_tracked.begin();it!=g_tracked.end();) {
+    if (c.ents.retained_entity(it->first)) { it=g_tracked.erase(it); continue; }
+    const auto s=st.find(it->first);
+    const bool gone=s==st.end() || !c.ents.handle_for_id(it->first);
+    bool keep=false;
+    if (!gone) {
+      const auto& e=s->second;
+      keep=streaming::interested(recipient_distance({e.x,e.y,e.z}),it->second.type==EntityType::Vehicle,true);
+      // A seated actor must not vanish at the shorter foot-ped radius.
+      if (!keep && it->second.type==EntityType::Ped && n::DoesCharExist(it->second.handle) && n::IsCharInAnyCar(it->second.handle)) {
+        const auto car=c.ents.id_for_handle(n::StoreCarCharIsInNoSave(it->second.handle),EntityType::Vehicle);
+        keep=car && g_tracked.contains(*car);
       }
-      if (added < kMaxNewPerScan && track(c, net, ped, EntityType::Ped, n::GetCharModel(ped))) ++added;
     }
-    for (int i = 0; i < kCarTries && added < kMaxNewPerScan; ++i) {
-      const n::Vehicle v = random_car(mid, kRegisterM + 20.0f);
-      if (!free_car(c, v) || !in_zone(n::GetCarCoordinates(v))) continue;
-      if (count_of(EntityType::Vehicle) >= kMaxCars || !shareable_occupants(c, v)) continue;
-      // Parked cars are shared too. Register the car before all of its NPC occupants.
-      const auto model = n::GetCarModel(v);
-      if (!model || !track(c, net, v, EntityType::Vehicle, model)) continue;
-      ++added;
-      track_occupants(c, net, v, added);
-    }
-    for (int i = 0; i < kPedTries && added < kMaxNewPerScan; ++i) {
-      const n::Ped p = random_ped(mid, kRegisterM + 20.0f);
-      if (!free_ped(c, p) || n::IsCharInAnyCar(p) || count_of(EntityType::Ped) >= kMaxPeds) continue;
-      if (!in_zone(n::GetCharCoordinates(p))) continue;
-      const std::uint32_t model = n::GetCharModel(p);
-      if (!model) continue;
-      if (track(c, net, p, EntityType::Ped, model)) ++added;
+    if (gone || (!keep && !g_reconnect_grace)) {
+      if (s!=st.end()) release(c,net,it->first,it->second,gone ? "gone" : "outside recipient interest");
+      it=g_tracked.erase(it);
+    } else ++it;
+  }
+  if (std::none_of(c.players.begin(),c.players.end(),[&](const auto& p){return p.id!=my_id;})) return;
+
+  const auto peds=population::peds();
+  for (const auto ped:peds)
+    if (c.ents.protected_occupant(ped) && n::IsCharInAnyCar(ped)) c.player_cars.insert(n::StoreCarCharIsInNoSave(ped));
+  auto car_pool=population::snapshot(population::Kind::Vehicle);
+  const unsigned car_limit=session_settings::current().car_budget; // fingerprint fallback must never bypass the sparse cap
+  auto cars=std::move(car_pool.handles);
+  // Safe fallback if a version fingerprint fails; never fabricate pool handles.
+  if (cars.empty()) for (const auto& p:c.players) if (p.id!=my_id)
+    for (int i=0;i<kCarTries;++i) if (const auto car=random_car(p.pos,kRegisterM)) cars.push_back(car);
+  for (const auto ped:peds) if (n::IsCharInAnyCar(ped)) cars.push_back(n::StoreCarCharIsInNoSave(ped));
+  std::sort(cars.begin(),cars.end()); cars.erase(std::unique(cars.begin(),cars.end()),cars.end());
+  struct CarCandidate { n::Vehicle handle; float distance; bool police; };
+  std::vector<CarCandidate> candidates;
+  for (const auto car:cars) {
+    if (!free_car(c,car)) continue;
+    const auto d=recipient_distance(n::GetCarCoordinates(car));
+    bool police=false;
+    if (streaming::interested(d,true,false) && selected_car(car,police)) candidates.push_back({car,d,police});
+  }
+  std::stable_sort(candidates.begin(),candidates.end(),[](const auto& a,const auto& b){return a.police!=b.police ? a.police>b.police : a.distance<b.distance;});
+  unsigned ordinary_count=0,police_count=0;
+  for (const auto& [id,t]:g_tracked) if (t.type==EntityType::Vehicle) ++(t.police ? police_count : ordinary_count);
+  int added=0;
+  for (const auto& candidate:candidates) {
+    if (added>=kMaxNewPerScan || count_of(EntityType::Vehicle)>=car_limit) break;
+    auto& count=candidate.police ? police_count : ordinary_count;
+    if (count>=(candidate.police ? streaming::police_slots : car_limit-streaming::police_slots)) continue;
+    const auto car=candidate.handle;
+    if (!shareable_occupants(c,car)) continue;
+    if (const auto model=n::GetCarModel(car); model && track(c,net,car,EntityType::Vehicle,model,candidate.police)) {
+      ++added;++count;
+      track_occupants(c,net,car,added);
     }
   }
-  // Retry occupants that did not fit the previous frame's registration budget.
-  std::vector<n::Vehicle> cars;
-  for (const auto& [id, t] : g_tracked)
-    if (t.type == EntityType::Vehicle && n::DoesVehicleExist(t.handle)) cars.push_back(t.handle);
-  for (const auto car : cars) track_occupants(c, net, car, added);
-  if (added)
-    log::info("Ambient: shared {} more ({} peds, {} cars)", added, count_of(EntityType::Ped), count_of(EntityType::Vehicle));
+  // Finish occupants before unrelated foot traffic consumes the scan budget.
+  for (const auto& [id,t]:g_tracked)
+    if (t.type==EntityType::Vehicle && n::DoesVehicleExist(t.handle)) track_occupants(c,net,t.handle,added);
+  struct PedCandidate { n::Ped handle; float distance; bool police; };
+  std::vector<PedCandidate> foot;
+  for (const auto ped:peds) {
+    if (!free_ped(c,ped) || n::IsCharInAnyCar(ped)) continue;
+    const auto d=recipient_distance(n::GetCharCoordinates(ped));
+    if (!streaming::interested(d,false,false)) continue;
+    std::uint32_t type=0; n::invoke(0x18F477E1,ped,&type);
+    foot.push_back({ped,d,type==6});
+  }
+  std::stable_sort(foot.begin(),foot.end(),[](const auto& a,const auto& b){
+    if (a.distance<=streaming::near_m && b.distance>streaming::near_m) return true;
+    if (b.distance<=streaming::near_m && a.distance>streaming::near_m) return false;
+    return a.police!=b.police ? a.police>b.police : a.distance<b.distance;
+  });
+  for (const auto& p:foot) {
+    if (added>=kMaxNewPerScan || count_of(EntityType::Ped)>=kMaxPeds) break;
+    if (const auto model=n::GetCharModel(p.handle); model && track(c,net,p.handle,EntityType::Ped,model)) ++added;
+  }
+  if (added) log::info("Ambient discovery: +{} candidates ({} published peds, {} cars), vehicle interest {}m / release {}m",
+                      added,count_of(EntityType::Ped),count_of(EntityType::Vehicle),streaming::vehicle_enter_m,streaming::vehicle_leave_m);
 }
 
 // ---------------------------------------------------------------- joiner
 
-void joiner_thin(Ctx& c, const n::Vector3& host_pos, const n::Vector3& me) {
-  auto in_zone = [&](const n::Vector3& p) { return dist(p, host_pos) <= kRegisterM && dist(p, me) <= kRegisterM; };
-  const n::Vector3 mid{(host_pos.x + me.x) / 2, (host_pos.y + me.y) / 2, (host_pos.z + me.z) / 2};
-  int deleted = 0;
-  // Police squads are grouped and invisible to random-character searches on
-  // the client too. Remove only ordinary, unshared actors; one protected
-  // occupant protects the WHOLE car before any deletion takes place.
-  for (auto ped : population::peds()) {
-    if (deleted >= kMaxDeletesPerScan) break;
-    if (!free_ped(c, ped) || !in_zone(n::GetCharCoordinates(ped))) continue;
-    if (n::IsCharInAnyCar(ped)) {
-      auto car = n::StoreCarCharIsInNoSave(ped);
-      if (!free_car(c, car)) continue;
-      std::vector<n::Ped> occupants;
-      if (const auto p = n::GetDriverOfCar(car)) occupants.push_back(p);
-      const auto count = std::min<std::uint32_t>(n::GetMaximumNumberOfPassengers(car), 8);
-      for (std::uint32_t seat = 0; seat < count; ++seat)
-        if (const auto p = n::GetCharInCarPassengerSeat(car, seat)) occupants.push_back(p);
-      if (!std::all_of(occupants.begin(), occupants.end(), [&](auto p) { return free_ped(c, p); })) continue;
-      for (auto p : occupants) n::DeleteChar(p);
-      n::DeleteCar(car);
-    } else n::DeleteChar(ped);
-    ++deleted;
-  }
-  for (int i = 0; i < kCarTries && deleted < kMaxDeletesPerScan; ++i) {
-    n::Vehicle v = random_car(mid, kRegisterM + 20.0f);
-    if (!free_car(c, v) || !in_zone(n::GetCarCoordinates(v))) continue;
-    std::vector<n::Ped> occupants;
-    if (const auto p = n::GetDriverOfCar(v)) occupants.push_back(p);
-    const auto count = std::min<std::uint32_t>(n::GetMaximumNumberOfPassengers(v), 8);
-    for (std::uint32_t s = 0; s < count; ++s)
-      if (const auto p = n::GetCharInCarPassengerSeat(v, s)) occupants.push_back(p);
-    // Any human, networked ped or mission ped protects the WHOLE car. Never
-    // delete a driver first and only then discover a passenger we must preserve.
-    if (!std::all_of(occupants.begin(), occupants.end(), [&](n::Ped p) { return free_ped(c, p); })) continue;
-    for (auto p : occupants) n::DeleteChar(p);
-    n::DeleteCar(v);
-    ++deleted;
-  }
-  for (int i = 0; i < kPedTries && deleted < kMaxDeletesPerScan; ++i) {
-    n::Ped p = random_ped(mid, kRegisterM + 20.0f);
-    if (!free_ped(c, p) || n::IsCharInAnyCar(p) || !in_zone(n::GetCharCoordinates(p))) continue;
-    n::DeleteChar(p);
-    ++deleted;
+// Never delete a local car or pedestrian. In overlapping streamed areas only,
+// choose one source of NEW random traffic once ordinary shared cars exist.
+// Parked-car density and ped density remain entirely owned by the game.
+bool g_random_source_remote=false;
+void random_source(bool remote) {
+  if (remote || g_random_source_remote) n::invoke(0x073505E0 /* SET_RANDOM_CAR_DENSITY_MULTIPLIER */,remote ? 0.0f : 1.0f);
+  g_random_source_remote=remote;
+}
+std::uint32_t g_parked_poll=0;std::size_t g_parked_cursor=0;
+void observe_parked(Ctx& c,std::uint32_t now,std::uint8_t my_id,bool hosting,net::Session& net) {
+  if (now-g_parked_poll<200) return;
+  g_parked_poll=now;
+  const auto ped=c.ents.player_ped ? c.ents.player_ped(my_id) : 0;
+  if (!ped || !n::DoesCharExist(ped)) return;
+  const auto pos=n::GetCharCoordinates(ped);
+  const auto cars=population::vehicles();
+  if (cars.empty()) return;
+  for (std::size_t i=0;i<std::min<std::size_t>(12,cars.size());++i) {
+    const auto car=cars[g_parked_cursor++%cars.size()];
+    if (!car || !n::DoesVehicleExist(car) || c.player_cars.contains(car) || c.ents.id_for_handle(car,EntityType::Vehicle)) continue;
+    if (n::GetDriverOfCar(car) || n::invoke<bool>(kIsCarAMissionCar,car) || dist(pos,n::GetCarCoordinates(car))>=39.0f) continue;
+    if (n::HasCarBeenDamagedByChar(car,ped) && shareable_occupants(c,car))
+      c.ents.register_vehicle(car,my_id,hosting,net); // token idempotency/retry; full post-hit baseline
   }
 }
 
@@ -307,19 +317,22 @@ std::size_t shared_count() { return g_tracked.size(); }
 void tick(std::uint32_t now_ms, bool in_session, bool hosting, bool enabled, std::uint8_t my_id,
           const std::vector<PlayerPos>& players, EntitySync& ents, net::Session& net) {
   if (!in_session) { // EntitySync::clear() has dealt with the entities
+    random_source(false);g_parked_poll=0;g_parked_cursor=0;
     g_tracked.clear();
+    g_ped_discovery.clear(); g_host_frame=0;
+    g_discovered=g_committed=g_vanished=g_model_changed=g_ineligible=g_outside=0;g_discovery_report=0;
     g_had_partner = g_reconnect_grace = false;
     g_last_partner_seen = 0;
     police::tick(false, false, false, false, net);
-    if (g_thinning) set_density(1.0f), g_thinning = false;
     g_last_scan = 0;
     return;
   }
   Ctx c = make_ctx(ents, players);
   if (hosting) {
+    ++g_host_frame;
     police::tick(true, true, enabled, true, net);
-    if (g_thinning) set_density(1.0f), g_thinning = false;
     if (!enabled) {
+      g_ped_discovery.clear();
       if (!g_tracked.empty()) release_all(c, net);
       g_had_partner = g_reconnect_grace = false;
       return;
@@ -332,6 +345,17 @@ void tick(std::uint32_t now_ms, bool in_session, bool hosting, bool enabled, std
       g_reconnect_grace = hold;
       log::info("Population: reconnect grace {} ({} tracked entities)", hold ? "holding" : "ended", g_tracked.size());
     }
+    // A native pool slot observed in frame N is only a candidate. If the exact
+    // reference is gone in N+1, cancel locally: NO network ID/Create/Delete,
+    // NO replica factory, NO HP buffer on an already-transient source.
+    if (partner_present) observe_parked(c,now_ms,my_id,true,net);
+    if (partner_present) commit_ped_discovery(c,my_id,net);
+    else g_ped_discovery.clear();
+    if (now_ms-g_discovery_report>=5000) {
+      g_discovery_report=now_ms;
+      log::info("NPC source commit totals: observed {} published {} vanished-before-publish {} model-changed {} ineligible {} outside {} pending {} live {}",
+          g_discovered,g_committed,g_vanished,g_model_changed,g_ineligible,g_outside,g_ped_discovery.size(),count_of(EntityType::Ped));
+    }
     if (now_ms - g_last_scan >= kScanMs) {
       g_last_scan = now_ms;
       host_scan(c, my_id, net);
@@ -339,27 +363,19 @@ void tick(std::uint32_t now_ms, bool in_session, bool hosting, bool enabled, std
     return;
   }
 
-  // Joiner.
-  const PlayerPos *host = nullptr, *me = nullptr;
-  for (const PlayerPos& p : players) {
-    if (p.id == net::kHostId) host = &p;
-    if (p.id == my_id) me = &p;
+  if (enabled) observe_parked(c,now_ms,my_id,false,net);
+  bool remote=g_random_source_remote && enabled;
+  if (enabled && now_ms-g_last_scan>=kScanMs) {
+    g_last_scan=now_ms;remote=false;
+    const PlayerPos *host=nullptr,*me=nullptr;
+    for (const auto& p:players) {if (p.id==net::kHostId) host=&p;if (p.id==my_id) me=&p;}
+    if (host && me && dist(host->pos,me->pos)<streaming::vehicle_enter_m) {
+      for (const auto& s:ents.status()) if (s.type==EntityType::Vehicle && s.spawned && !s.live && !s.police &&
+          (s.id&0x800000u) && dist(me->pos,{s.x,s.y,s.z})<streaming::vehicle_enter_m) {remote=true;break;}
+    }
   }
-  const float d = host && me ? dist(host->pos, me->pos) : 1e9f;
-  const bool want = enabled && d < (g_thinning ? kThinOffM : kThinOnM);
-  if (want != g_thinning) {
-    g_thinning = want;
-    if (!want) set_density(1.0f);
-    log::info("DPatch population: {} independent client generation near host", want ? "suppressed" : "restored");
-  }
-  police::tick(true, false, enabled, want, net);
-  if (!want) return;
-  // Reapply each frame: a population/script update must not re-enable a second city.
-  set_density(kThinDensity);
-  if (now_ms - g_last_scan >= kScanMs) {
-    g_last_scan = now_ms;
-    joiner_thin(c, host->pos, me->pos);
-  }
+  random_source(remote);
+  police::tick(true,false,enabled,false,net);
 }
 
 } // namespace ivc::sync::ambient

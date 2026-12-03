@@ -194,7 +194,7 @@ void VehicleBoarding::request(std::uint32_t vehicle, std::int8_t seat, bool host
   if (pending_.vehicle || (current.vehicle && !(current.confirmed && current.vehicle == vehicle &&
       current.seat >= 0 && seat == -1))) return;
   pending_ = {vehicle, ++next_request_, 0, now, seat, false};
-  pending_since_ = now, animate_ = animate, task_started_ = false, commit_sent_ = false;
+  pending_since_ = now, outside_since_ = 0, animate_ = animate, task_started_ = false, commit_sent_ = false;
   log::info("DPatch seat: requesting car {} seat {} token {} {}", vehicle, seat, pending_.request,
             animate ? "entry" : "observed native entry");
   submit(SeatOp::Request, pending_, hosting, my_id, entities, net);
@@ -245,8 +245,10 @@ void VehicleBoarding::tick(bool active, bool hosting, std::uint8_t my_id, n::Ped
   bool pressed = false;
   if (interactive) pressed = latch_.update(down); else latch_.reset();
   if (!down) hold_exit_ = false;
-  const auto& own = ledger_.get(my_id);
-  if (!own.vehicle) release_sent_ = false;
+  // Host submit() mutates the ledger synchronously. Keep this tick's observation
+  // stable; do not let release/replace rewrite the reference halfway through it.
+  const auto own = ledger_.get(my_id);
+  if (!own.vehicle) release_gate_.clear();
   const bool alive = !n::IsCharDead(me);
   const n::Vehicle physical = alive && n::IsCharInAnyCar(me) ? n::StoreCarCharIsInNoSave(me) : 0;
   // Retain/register a real vehicle even before the reliable claim is confirmed.
@@ -258,9 +260,9 @@ void VehicleBoarding::tick(bool active, bool hosting, std::uint8_t my_id, n::Ped
       outside_since_ = 0;
     } else {
       if (!outside_since_) outside_since_ = now;
-      if (!release_sent_ && (!alive || now - outside_since_ > 250)) {
+      if (!release_gate_.sent_for(own) && (!alive || now - outside_since_ > 250)) {
+        release_gate_.mark(own);
         submit(SeatOp::Release, own, hosting, my_id, entities, net);
-        release_sent_ = true;
       }
     }
     if (pending_.request == own.request) pending_ = {}, task_started_ = false, commit_sent_ = false;
@@ -395,7 +397,8 @@ void VehicleBoarding::clear() {
   latch_.reset();
   pending_ = {};
   pending_since_ = outside_since_ = cooldown_until_ = 0;
-  animate_ = task_started_ = commit_sent_ = release_sent_ = false;
+  animate_ = task_started_ = commit_sent_ = false;
+  release_gate_.clear();
   blocked_entry_ = protected_local_ = hold_exit_ = false;
   protected_ped_ = 0;
   // Keep the monotonically increasing request counter across reconnects.

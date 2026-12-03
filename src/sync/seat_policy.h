@@ -12,6 +12,15 @@ struct SeatClaim {
   bool confirmed = false;
 };
 
+// A release belongs to one claim, not to the player's entire in-car lifetime.
+// A blocked-door driver->passenger transition can replace the claim in one tick.
+struct SeatReleaseGate {
+  std::uint32_t vehicle=0,request=0;
+  bool sent_for(const SeatClaim& c) const {return vehicle && vehicle==c.vehicle && request==c.request;}
+  void mark(const SeatClaim& c) {vehicle=c.vehicle;request=c.request;}
+  void clear() {vehicle=request=0;}
+};
+
 inline bool confirmed_actor_handoff(const SeatClaim& claim,std::uint32_t actual_vehicle,std::int8_t actual_seat) {
   return claim.confirmed && actual_vehicle && claim.vehicle==actual_vehicle &&
       actual_seat>=-1 && actual_seat<8 && claim.seat==actual_seat;

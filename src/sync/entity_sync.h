@@ -28,6 +28,9 @@
 #include "sync/entity_protocol.h"
 #include "sync/puppet.h"
 #include "sync/npc_hit_protocol.h"
+#include "sync/npc_health_contract.h"
+#include "sync/realtime_policy.h"
+#include "sync/retired_ids.h"
 
 namespace ivc::sync {
 
@@ -47,12 +50,19 @@ struct EntityStatus {
   float error_m = 0, gain = 1, steer = 0;
   std::uint32_t snaps = 0;
   bool blocked = false;
+  float receive_hz = 0, extrapolated_pct = 0;
+  std::uint32_t packet_age_ms = 0;
+  bool police = false;
+  std::uint16_t health = 0;
+  bool traffic_playback=false;
+  std::uint32_t traffic_rebases=0;
 };
 
 class EntitySync {
  public:
   std::uint32_t send_hz = 15;
   std::uint32_t ambient_send_hz = 10; // ambient (M5b) entities stream slower: there can be dozens
+  std::uint32_t realtime_send_hz = 30, realtime_interp_ms = 67;
   // Our local ped for a player id (us or their copy), for copies aiming at the player a mission ped shoots.
   std::function<natives::Ped(std::uint8_t)> player_ped;
   std::uint32_t interp_delay_ms = 100;
@@ -97,8 +107,11 @@ class EntitySync {
   // by token; only the host allocates an id. Registered cars continue streaming empty.
   std::optional<std::uint32_t> register_vehicle(natives::Vehicle car, std::uint8_t my_id, bool hosting, net::Session& net);
   bool retained_vehicle(std::uint32_t id) const;
+  bool vehicle_registration_pending(natives::Vehicle car) const;
   bool retained_entity(std::uint32_t id) const;
   std::optional<std::uint8_t> owner_of(std::uint32_t id) const;
+  std::optional<std::uint32_t> vehicle_epoch(std::uint32_t id) const;
+  std::optional<std::uint32_t> vehicle_pose_time(std::uint32_t id) const;
   bool host_vehicle_owner(std::uint32_t id, std::uint8_t owner, net::Session& net);
   void host_retain_vehicle(std::uint32_t id);
   // Driver claims override proximity migration; supplied by the reliable seat coordinator.
@@ -129,11 +142,11 @@ class EntitySync {
   void set_attached(std::uint32_t id, bool attached);
 
   // --- combat (M5) ---
-  // Damage our player did to follower copies since the last call (copies sit on a
-  // refilled health buffer, so local hits never kill them; the sim owner decides).
+  // Measure local damage BEFORE authoritative reconciliation. NPC copies use
+  // real logical HP: reliable hit/death reports and atomic acks preserve outcomes.
   std::vector<Damage> collect_hits(natives::Ped attacker, std::uint8_t my_id, bool hosting, net::Session& net);
   // Damage reported against an entity: applied only if we are its sim owner.
-  void apply_damage(std::uint32_t id, std::uint16_t amount, std::uint8_t my_id);
+  void apply_damage(const Damage& damage,std::uint8_t sender,net::Session& net);
 
  private:
   struct Entity {
@@ -142,6 +155,7 @@ class EntitySync {
     std::uint32_t model = 0;
     std::uint8_t sim_owner = 0;
     std::uint32_t epoch = 1, registration_token = 0;
+    std::uint32_t previous_epoch=0,handoff_ms=0;
     std::uint8_t origin = 255;
     bool retained = false; // player-used ambient cars must not be released by an interest-zone scan
     std::uint32_t last_use_ms = 0;
@@ -150,19 +164,33 @@ class EntitySync {
     natives::Handle handle = 0;
     bool live = false; // current mode of our local copy
     bool received_state = false, buffered_health = false, local_death_reported = false;
-    std::uint16_t logical_health = 200;
+    std::uint16_t logical_health = 200, ped_shown_health = 200;
+    NpcHealthContract npc_health;
+    std::array<std::uint32_t,net::kMaxPlayers> hit_acknowledged{};
     std::uint32_t health_revision = 0, impact_until_ms = 0;
     EntityInterpolator interp;
     EntityState last{}; // latest pose we know (ours if live, else latest received)
     std::uint16_t seq = 0;
     std::uint32_t last_send_ms = 0;
+    SendCadence send_clock,pose_clock;
+    bool controls_due=false;
+    natives::Handle colour_read_handle=0;
+    std::optional<bool> posed_siren; // state transition only, not a native poll per render frame
     std::uint32_t migrations = 0;
     bool shown_dead = false; // follower: owner reported death, we killed our copy
-    bool police = false;
+    bool police = false; // ped type6 OR police road vehicle (host classified)
+    bool police_priority = false; // active nearby vehicle, with distance/speed hysteresis
     bool pinned = false;     // script-owned; replicated to protect story actors on clients too
     bool attached = false;   // attached to a parent: no stream in or out
+    bool far_visual = false, forced_render = false;
+    float stream_delay_ms = -1;
     bool moving = false;     // precise entities: moving at the last send (a stop sends the rest pose)
     std::uint8_t rest_sends = 0;
+    std::uint32_t posed_time=0;
+    bool have_posed_time=false;
+    VehicleControls posed_controls;
+    float posed_rpm=0;
+    std::uint8_t posed_engine_state=0;
     CarFollower car;         // vehicle followers: physics-follow (wheels roll, collisions)
     // Ped followers: driven like a partner's copy (walk/run to the stream, gun, shots, ragdoll, seat).
     std::unique_ptr<Puppet> driver;
@@ -174,6 +202,7 @@ class EntitySync {
   void restore_native_health(Entity& e);
   void apply_npc_hit(Entity& e, const NpcHit& hit, net::Session& net);
   void publish_npc_health(Entity& e, net::Session& net);
+  void send_npc_health(const Entity& e, net::Session& net);
   void receive_npc_hit(const net::GameMessage& m, net::Session& net);
   EntityCreate describe(const Entity& e) const;
   void apply_create(const EntityCreate& c, std::uint8_t my_id);
@@ -188,17 +217,19 @@ class EntitySync {
   void evaluate_ownership(const std::vector<PlayerPos>& players, std::uint8_t my_id, net::Session& net);
   void destroy_copy(Entity& e);
 
-  NpcHitSerials hit_serials_;
+  NpcHitSerials hit_serials_,vehicle_hit_serials_;
   std::uint32_t next_hit_serial_ = 0;
   std::map<std::uint32_t, Entity> ents_;
   struct PendingVehicle { natives::Vehicle handle; std::uint32_t model, sent_ms; };
   std::map<std::uint32_t, PendingVehicle> pending_vehicles_;
   std::map<std::pair<std::uint8_t, std::uint32_t>, std::uint32_t> registered_tokens_;
-  std::set<std::uint32_t> retired_; // tombstones: an old create cannot resurrect a deleted entity
+  RetiredIds retired_; // tombstones: an old create cannot resurrect a deleted entity
   std::uint32_t next_vehicle_token_ = 0;
   std::uint32_t next_id_ = 1;
   std::uint32_t next_ambient_id_ = 0;
   std::uint32_t last_eval_ms_ = 0;
+  unsigned background_spawn_budget_ = 8;
+  std::uint32_t car_spawn_slots_ = 0, ped_spawn_slots_ = 0, render_slots_ = 0, last_tick_ms_ = 0;
   std::vector<PlayerPos> players_; // this frame's (for the target a mission ped is shooting at)
 };
 

@@ -12,7 +12,7 @@
 namespace ivc::weapon_probe {
 namespace {
 using Vec = natives::Vector3;
-std::atomic<void*> g_owner{nullptr};
+std::atomic<void*> g_owner{nullptr}, g_native_owner{nullptr};
 std::mutex g_lock;
 Snapshot g_sample;
 struct Replica { natives::Ped handle=0; void* actor=nullptr; Vec target{}; sync::VisualShotBudget budget{}; };
@@ -48,7 +48,15 @@ bool __fastcall fire(void* weapon,void*,void* ped,const void* matrix,const void*
   alignas(16) float directed[4]{};
   {
     std::lock_guard lock(g_lock);
+    // A real local shot NEVER consumes a replica budget, even after pool reuse.
+    const bool local = ped && (ped==g_owner.load(std::memory_order_acquire) ||
+        ped==g_native_owner.load(std::memory_order_acquire));
     for (auto& r : g_replicas) if (r.actor && r.actor==ped) {
+      if (local) {
+        r=Replica{};
+        log::warn("Weapon probe: stale replica registration cleared; LOCAL shot allowed");
+        continue;
+      }
       if (!r.budget.take(GetTickCount())) return false; // no extra AI-generated replica bullets/damage
       directed[0]=r.target.x, directed[1]=r.target.y, directed[2]=r.target.z;
       target=directed; // source aim, not independently chosen local AI target
@@ -65,6 +73,7 @@ bool __fastcall fire(void* weapon,void*,void* ped,const void* matrix,const void*
     std::lock_guard lock(g_lock);
     if (ped==g_owner.load(std::memory_order_acquire)) {
       ++g_sample.shots;
+      g_sample.last_shot_ms=GetTickCount();
       g_sample.ray = ray;
       if (ray) g_sample.origin=from, g_sample.target=to;
     }
@@ -104,12 +113,18 @@ void* object(natives::Ped ped) {
 Snapshot watch(natives::Ped ped) {
   const bool available = ped && install();
   void* owner = available ? object(ped) : nullptr;
+  const auto native_hero=ped ? natives::GetPlayerChar(natives::GetPlayerId()) : 0;
+  g_native_owner.store(available && native_hero ? object(native_hero) : nullptr,std::memory_order_release);
   std::lock_guard lock(g_lock);
   const auto previous = g_owner.exchange(owner,std::memory_order_acq_rel);
   if (previous!=owner) g_sample.ray=false;
   auto result = g_sample;
   result.available=available && owner;
   return result;
+}
+bool recent_source_shot(std::uint32_t max_age_ms) {
+  std::lock_guard lock(g_lock);
+  return g_sample.last_shot_ms && GetTickCount()-g_sample.last_shot_ms<=max_age_ms;
 }
 bool queue_replica(natives::Ped ped, const Vec& target, std::uint16_t shots) {
   if (!ped || !finite(target) || !install()) return false;

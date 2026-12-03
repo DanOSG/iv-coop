@@ -14,6 +14,7 @@
 #include "game/phone.h"
 #include "game/player_slots.h"
 #include "net/bytes.h"
+#include "sync/local_player.h"
 
 namespace ivc::downed {
 namespace {
@@ -79,6 +80,7 @@ void* g_guard_ped = nullptr;      // our CPed
 volatile bool g_guard = false;    // on a mission with downed on
 volatile bool g_allow_death = false;
 volatile bool g_lethal_hit = false;
+thread_local void* g_owner_death_object=nullptr; // exact replica only, only during owner-authored native setter
 
 template <class T> T at_static(std::uintptr_t va) {
   return reinterpret_cast<T>(va - 0x400000 + reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
@@ -104,15 +106,15 @@ SetHealthFn g_set_health = nullptr;
 SetHealth2Fn g_set_health2 = nullptr, g_add_health = nullptr;
 
 void __fastcall set_health_detour(void* ped, void*, float value, int flag) {
-  if (player_slots::is_slot_object(ped)) return g_set_health(ped, std::max(value, kCopyFloor), flag);
+  if (player_slots::is_slot_object(ped) && ped!=g_owner_death_object) return g_set_health(ped, std::max(value, kCopyFloor), flag);
   g_set_health(ped, guarding(ped) ? floor_hit(value) : value, flag);
 }
 void __fastcall set_health2_detour(void* ped, void*, float value) {
-  if (player_slots::is_slot_object(ped)) return g_set_health2(ped, std::max(value, kCopyFloor));
+  if (player_slots::is_slot_object(ped) && ped!=g_owner_death_object) return g_set_health2(ped, std::max(value, kCopyFloor));
   g_set_health2(ped, guarding(ped) ? floor_hit(value) : value);
 }
 void __fastcall add_health_detour(void* ped, void*, float delta) {
-  if (player_slots::is_slot_object(ped)) return g_add_health(ped, std::max(health_of(ped) + delta, kCopyFloor) - health_of(ped));
+  if (player_slots::is_slot_object(ped) && ped!=g_owner_death_object) return g_add_health(ped, std::max(health_of(ped) + delta, kCopyFloor) - health_of(ped));
   if (guarding(ped)) {
     const float now = *reinterpret_cast<float*>(static_cast<std::uint8_t*>(ped) + kOffHealth);
     delta = floor_hit(now + delta) - now;
@@ -127,6 +129,13 @@ void* ped_object(n::Ped handle) {
   } __except (EXCEPTION_EXECUTE_HANDLER) {
     return nullptr;
   }
+}
+
+__declspec(noinline) void set_replica_zero(n::Ped ped) {n::SetCharHealth(ped,0);}
+void owner_death_setter(n::Ped ped,void* object) {
+  void* previous=g_owner_death_object;
+  __try {g_owner_death_object=object;set_replica_zero(ped);}
+  __finally {g_owner_death_object=previous;} // restore even if a native raises SEH
 }
 
 void go_down(n::Ped me) {
@@ -172,6 +181,15 @@ void stop_reviving(n::Ped me) {
 }
 
 } // namespace
+
+bool replica_owner_death(natives::Ped ped) {
+  if (!ped || !natives::DoesCharExist(ped) || ped==natives::GetPlayerChar(natives::GetPlayerId()) ||
+      ped==sync::capture_ped()) return false;
+  void* object=ped_object(ped);
+  if (!object || object==g_guard_ped) return false;
+  owner_death_setter(ped,object);
+  return natives::IsCharDead(ped) || natives::GetCharHealth(ped)<=100;
+}
 
 void InjuredPose::update(n::Ped ped, std::uint32_t now) {
   if (!ped || !n::DoesCharExist(ped)) return;
