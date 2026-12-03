@@ -1,0 +1,58 @@
+{
+  "version": "0.9.1 + DPatch 18",
+  "protocol": 20,
+  "machine": "x86 / PE32 DLL",
+  "pdb_guid": "6f264c3e-6b96-4e8f-b19f-40cbaeef6e36",
+  "pdb_age": 53,
+  "pdb_pair_verified": true,
+  "files": {
+    "plugins/iv-coop.asi": {
+      "bytes": 4961792,
+      "sha256": "d8925ae2684a8219654f5dd3bf609411af5fe1f854f233fa64fe27749dfe5cfe"
+    },
+    "README_RU.md": {
+      "bytes": 4222,
+      "sha256": "f10d07aa99270af82151b6d6be9ecfed6bbae2ee4c2aa2e9e999976ff5d89460"
+    },
+    "symbols/iv-coop.pdb": {
+      "bytes": 98095104,
+      "sha256": "4f03d04f2af6e0ca7dd069722cbdb08f9f7c97a6076cd4a7e3f6714d7d561021"
+    },
+    "THIRD_PARTY/Dear-ImGui-LICENSE.txt": {
+      "bytes": 1104,
+      "sha256": "55e058cc5899e6077a819ad1005d6d1f4528f65ae100795c9692f9fa6525a8ce"
+    },
+    "THIRD_PARTY/ENet-LICENSE.txt": {
+      "bytes": 1067,
+      "sha256": "49edd0cbc1c43abd9f85f5f24112bfea4b80097d9d81607d26f973c6cb09a546"
+    },
+    "THIRD_PARTY/MinHook-LICENSE.txt": {
+      "bytes": 4446,
+      "sha256": "4f21f857550d7be854da6ea5f2da4e6775ca4e3fbb535e4f3d961c47d0bf3335"
+    }
+  },
+  "manifest_verified": true,
+  "archive": {
+    "path": "E:\\Gits\\iv-coop-audit\\iv-coop-0.9.1-DPatch-18.zip",
+    "bytes": 27106505,
+    "sha256": "129f2f12148f0045818361ad67e9cbb8842ba345fd357a3491cf3c2aab5e6605",
+    "verified": true
+  },
+  "older_releases_verified": {
+    "iv-coop-0.9.1-DPatch-4.zip": "aa38b7bea20d38cd115ebf4864cf95c74d063d20395b1e19b40182a0c94ab7b5",
+    "iv-coop-0.9.1-DPatch-5.zip": "47cfc2c069fd9dd76f91a5fa8ebb7ef86967fdc1f2f3d0c81db75f409432b7ca",
+    "iv-coop-0.9.1-DPatch-6.zip": "b8f543cfbd022a565b81dee22484f3fc77ec6e9239c6719226b953f85c109fe7",
+    "iv-coop-0.9.1-DPatch-7.zip": "9d158a6a04696f0bb84e3939f575db1fbbf600746eecf04b0b18a3dc7ca6df6d",
+    "iv-coop-0.9.1-DPatch-8.zip": "9d8506487a5f74e29a49f24eae93575392647d01a48da2bfed6b245d164f59de",
+    "iv-coop-0.9.1-DPatch-9.zip": "3a457694aa2a60f52bddd50a0fa0c3d4b78c3fa2ca2c62e797ed51bcc6590b41",
+    "iv-coop-0.9.1-DPatch-10.zip": "9c1a2fa1f743e9515d224a6077dd356d42e4890f1fdf00b2efde82fcd7c83389",
+    "iv-coop-0.9.1-DPatch-11.zip": "798f38e9e2b164b27007b3ce711cefc2b9eac6c55ecf9b9c76b8600c110f20c7",
+    "iv-coop-0.9.1-DPatch-12.zip": "e1c9f87587956aecf1fdc44a04a927ae8d1eb044262bdd4ef96467ad129c7312",
+    "iv-coop-0.9.1-DPatch-13.zip": "1ad4f7a02696ca7bab0e1be1668c562dbd0872facb150988a11295e399cd2d07",
+    "iv-coop-0.9.1-DPatch-14.zip": "195ae5c75c9d0ec8bb576054d8b849a8dcec6c1e6727597a0426dead04e60143",
+    "iv-coop-0.9.1-DPatch-15.zip": "48a2ca02a7619dad95777e176bf0ffafc05f2d100757cd671ca00bb19769e8e5",
+    "iv-coop-0.9.1-DPatch-16.zip": "33df5619bcd055982e5da7a4757a278ed86d2000bfd055d149255204f3e414a8",
+    "iv-coop-0.9.1-DPatch-17.zip": "614ffd33c8e79039193eba83953bdd6d502609abd9412f2487a151c1e2fc381f"
+  },
+  "two_pc_runtime_verified": false
+}
