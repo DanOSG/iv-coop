@@ -17,7 +17,8 @@ namespace ivc::player_slots {
 constexpr std::uint32_t kProtagonistModel = 0x6F0783F5; // joaat("player")
 
 // Game thread, script context. A player ped wearing `model` (loaded; CHANGE_PLAYER_MODEL) at `at`, ready
-// to be driven with tasks (no input, ignored by police and peds), or 0 on failure / all slots in use.
+// to be driven with tasks (no input, ignored by police and peds), with a private ped group for the engine's
+// vehicle-entry queries, or 0 on failure / all slots in use.
 natives::Ped acquire(const natives::Vector3& at, float heading, std::uint32_t model = kProtagonistModel);
 // Parks a ped returned by acquire. Anything else is ignored.
 void release(natives::Ped ped);

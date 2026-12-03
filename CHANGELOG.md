@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.2
+
+Sorry for the quiet few weeks: GTA 6 came out and I was busy playing it. Back on this now, and thanks to everyone who
+tested and reported bugs.
+
+- Fixed the host crashing when getting into a car a friend was driving or sitting in (issue #2). Fix by dyeness
+  (pull request #7): each friend's character now has its own group, which the game's car-entry code expects.
+- The game is never asked who sits in an empty passenger seat, which could crash it.
+- A friend who leaves while sitting in a car is taken out of it first, so the car doesn't go with them.
+
 ## 0.9.1
 
 - Fixed the crash when joining a friend in The Ballad of Gay Tony, the moment your character changed to the co-op

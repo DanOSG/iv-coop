@@ -7,6 +7,7 @@
 #include <array>
 
 #include "core/log.h"
+#include "game/player_group.h"
 
 namespace ivc::player_slots {
 namespace {
@@ -56,6 +57,7 @@ struct Slot {
   n::Ped ped = 0;      // script handle
   bool in_use = false;
   std::uint32_t model = kProtagonistModel;
+  std::uint32_t group = kNoPedGroup; // the slot's own ped group, kept while it's parked
 };
 
 constexpr std::uintptr_t kPedPool = 0x18B6F1C, kFnPoolAt = 0x499D20; // script handle -> CPed*
@@ -143,11 +145,49 @@ bool wear(std::uint32_t i, std::uint32_t model) {
 }
 
 void park(n::Ped ped) {
+  // Out of any car first: moving a seated player ped underground can take the car (and whoever else is in it) along.
+  if (n::IsCharInAnyCar(ped)) n::WarpCharFromCarToCoord(ped, n::GetCharCoordinates(ped));
   n::ClearCharTasks(ped);
   n::SetCharVisible(ped, false);
   n::SetCharCollision(ped, false);
   n::SetCharCoordinatesNoOffset(ped, {0.0f, 0.0f, -100.0f});
   n::FreezeCharPosition(ped, true);
+}
+
+// Issue #2 (fix from PR #7 by dyeness): the vehicle-entry query (0xD37EE0) takes CPed::GetGroup (0x9E87D0), adds 8 and
+// counts its followers at 0xB4BF90 with no null check. Our slots are created without a group, so entering a car a
+// partner sat in read 0xC at 0xB4BF92 on the host. Each slot gets a private group of its own (never the protagonist's
+// story group) that it keeps through parking and model changes.
+struct GroupApi {
+  std::uint32_t group_of(n::Ped ped) {
+    std::uint32_t group = kNoPedGroup;
+    invoke(0x58E53B06 /* GET_PED_GROUP_INDEX */, ped, &group);
+    return group;
+  }
+  bool exists(std::uint32_t group) { return invoke<bool>(0x3D385F6D /* DOES_GROUP_EXIST */, group); }
+  bool ped_exists(n::Ped ped) { return n::DoesCharExist(ped); }
+  n::Ped leader_of(std::uint32_t group) {
+    n::Ped leader = 0;
+    invoke(0x5DBB46B5 /* GET_GROUP_LEADER */, group, &leader);
+    return leader;
+  }
+  std::uint32_t create() {
+    std::uint32_t group = kNoPedGroup;
+    invoke(0x78300C0C /* CREATE_GROUP */, false, &group, true);
+    return group;
+  }
+  void set_leader(std::uint32_t group, n::Ped ped) { invoke(0x04C85E23 /* SET_GROUP_LEADER */, group, ped); }
+};
+
+bool prepare_group(Slot& s) {
+  GroupApi api;
+  const std::uint32_t before = api.group_of(s.ped);
+  if (!ensure_ped_group(s.ped, s.group, api)) {
+    log::error("PlayerSlots: no ped group for ped {}; keeping the slot parked", s.ped);
+    return false;
+  }
+  if (before == kNoPedGroup) log::info("PlayerSlots: ped group {} attached to ped {}", api.group_of(s.ped), s.ped);
+  return true;
 }
 
 void place(n::Ped ped, const n::Vector3& at, float heading) {
@@ -172,6 +212,10 @@ n::Ped acquire(const n::Vector3& at, float heading, std::uint32_t model) {
       continue;
     }
     if (!wear(i, model)) return 0;
+    if (!prepare_group(s)) {
+      park(s.ped);
+      return 0;
+    }
     // Left where it was parked: the puppet moves it once the slot has settled (sync/puppet). Teleporting a recycled
     // slot's player across the map in this frame crashed an engine worker reading the slot's stale data.
     (void)at, (void)heading;
@@ -207,6 +251,10 @@ n::Ped acquire(const n::Vector3& at, float heading, std::uint32_t model) {
     invoke(kSetPoliceIgnorePlayer, p, true);
     invoke(kSetEveryoneIgnorePlayer, p, true);
     if (!wear(i, model)) return 0;
+    if (!prepare_group(s)) {
+      park(s.ped);
+      return 0;
+    }
     place(s.ped, at, heading);
     s.in_use = true;
     log::info("PlayerSlots: created slot {} (ped {})", slot, s.ped);
