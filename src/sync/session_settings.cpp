@@ -22,6 +22,8 @@ Settings g_sent;
 DWORD g_last_send = 0;
 bool g_force_send = true;
 
+constexpr int car_limits[]={20,32,40,48,64};
+int budget_index(int n) {for(int i=0;i<5;++i) if(car_limits[i]==n)return i;return 2;}
 const char* ff_name(FriendlyFire f) {
   switch (f) {
     case FriendlyFire::On: return "On";
@@ -43,6 +45,7 @@ void save() {
   put(L"PartnerBlips", g_own.partner_blips);
   put(L"ScenesWatch", g_own.scenes_watch);
   put(L"AmbientSync", g_own.ambient_sync);
+  put(L"MaxAmbientCars",g_own.car_budget);
   put(L"Invasions", g_own.invasions);
 }
 
@@ -59,7 +62,7 @@ struct Entry {
 // Labels fit one phone line (about 19 characters with the value).
 constexpr Entry kEntries[] = {{"Team fire", 3},  {"Revive", 2},       {"Shared pay", 2},
                               {"Radio sync", 2}, {"Weather sync", 2}, {"Partner blips", 2}, {"Scenes", 2},
-                              {"Ambient sync", 2}, {"Invasions", 2}};
+                              {"Ambient sync", 2}, {"Invasions", 2}, {"Traffic cap",5}};
 
 int value_of(const Settings& s, int i) {
   switch (i) {
@@ -71,6 +74,7 @@ int value_of(const Settings& s, int i) {
     case 5: return s.partner_blips;
     case 6: return s.scenes_watch;
     case 7: return s.ambient_sync;
+    case 9: return budget_index(s.car_budget);
     default: return s.invasions;
   }
 }
@@ -85,12 +89,14 @@ void set_value(Settings& s, int i, int v) {
     case 5: s.partner_blips = v != 0; break;
     case 6: s.scenes_watch = v != 0; break;
     case 7: s.ambient_sync = v != 0; break;
+    case 9: s.car_budget=static_cast<std::uint8_t>(car_limits[v]);break;
     default: s.invasions = v != 0; break;
   }
 }
 
 std::string value_text(int i, int v) {
   if (i == 0) return ff_name(static_cast<FriendlyFire>(v));
+  if (i == 9) return std::to_string(car_limits[v]);
   if (i == 6) return v ? "Host cam" : "Own cam";
   return v ? "On" : "Off";
 }
@@ -114,6 +120,7 @@ void load(const std::filesystem::path& ini) {
   g_own.partner_blips = get(L"PartnerBlips", d.partner_blips) != 0;
   g_own.scenes_watch = get(L"ScenesWatch", d.scenes_watch) != 0;
   g_own.ambient_sync = get(L"AmbientSync", d.ambient_sync) != 0;
+  g_own.car_budget=static_cast<std::uint8_t>(car_limits[budget_index(get(L"MaxAmbientCars",d.car_budget))]);
   g_own.invasions = get(L"Invasions", d.invasions) != 0;
   // One-time migration: existing installations have AmbientSync=0 from 0.9.1.
   // Enable the requested shared world without replacing the user's INI, character
@@ -159,7 +166,7 @@ void tick(bool in_session, bool hosting, net::Session& net) {
   if (!g_force_send && g_own == g_sent && now - g_last_send < kSendMs) return;
   g_force_send = false, g_sent = g_own, g_last_send = now;
   net::Writer w;
-  w.put(kMsg).put(std::uint8_t{0}).put(static_cast<std::uint8_t>(g_own.friendly_fire)).put(pack_flags(g_own));
+  w.put(kMsg).put(std::uint8_t{0}).put(static_cast<std::uint8_t>(g_own.friendly_fire)).put(pack_flags(g_own)).put(g_own.car_budget);
   net.send_game(std::move(w.data()), true);
 }
 
@@ -169,6 +176,7 @@ void on_message(const net::GameMessage& m) {
   std::uint8_t type, sender, ff, flags;
   if (!r.get(type) || !r.get(sender) || !r.get(ff) || !r.get(flags) || ff > 2) return;
   Settings s;
+  if (!r.get(s.car_budget) || car_limits[budget_index(s.car_budget)]!=s.car_budget) return;
   s.friendly_fire = static_cast<FriendlyFire>(ff);
   s.downed = flags & 1, s.shared_payouts = flags & 2, s.radio_sync = flags & 4, s.world_sync = flags & 8,
   s.partner_blips = flags & 16, s.scenes_watch = flags & 32, s.ambient_sync = flags & 64, s.invasions = flags & 128;

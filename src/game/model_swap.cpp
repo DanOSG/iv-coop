@@ -110,7 +110,29 @@ bool change_player_model(n::Player player, std::uint32_t model) {
   const auto now=GetTickCount();
   if (!swap_quiet_ready(now,g_jumped_at,g_swapped_at)) return false; // let a teleport settle first
   // The player stays visible: hiding it first left TBoGT's facial blend shapes of the old ped registered (see the header).
+  // CHANGE_PLAYER_MODEL replaces the local inventory-bearing ped. Capture at
+  // the actual swap (not at join/request time): spent ammo must stay spent.
+  struct Slot {std::uint32_t weapon=0,total=0,clip=0;bool has_clip=false;};
+  Slot slots[12]{};
+  const bool local=player==n::GetPlayerId();
+  const auto selected=local ? n::GetCurrentCharWeapon(ped) : 0u;
+  if (local) for (unsigned i=0;i<12;++i) {
+    auto& w=slots[i];std::uint32_t a=0,b=0;
+    n::invoke(0x74EC7580,ped,i,&w.weapon,&a,&b);
+    if (!w.weapon || !n::invoke<bool>(0x11F759DE,ped,w.weapon)) {w.weapon=0;continue;}
+    w.total=n::GetAmmoInCharWeapon(ped,w.weapon);
+    w.has_clip=n::invoke<bool>(0x612C748F,ped,w.weapon,&w.clip);
+  }
   n::ChangePlayerModel(player, model);
+  const auto replacement=n::GetPlayerChar(player);
+  if (local && replacement && n::DoesCharExist(replacement) && n::GetCharModel(replacement)==model) {
+    for (const auto& w:slots) if (w.weapon) {
+      if (!n::invoke<bool>(0x11F759DE,replacement,w.weapon)) n::GiveWeaponToChar(replacement,w.weapon,w.total);
+      n::SetCharAmmo(replacement,w.weapon,w.total);
+      if (w.has_clip) n::invoke(0x6E1A0A84,replacement,w.weapon,w.clip);
+    }
+    n::SetCurrentCharWeapon(replacement,selected);
+  }
   g_pending = 0, g_swapped_at = GetTickCount();
   return true;
 }

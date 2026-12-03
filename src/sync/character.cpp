@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <map>
 
@@ -27,13 +28,11 @@ Character g_saved;
 bool g_configured = false;
 std::uint32_t g_version = 0; // bumped on every save (the sender resends)
 
-std::uint32_t male_hash() {
-  static const std::uint32_t h = n::GetHashKey("M_Y_MULTIPLAYER");
-  return h;
-}
-std::uint32_t female_hash() {
-  static const std::uint32_t h = n::GetHashKey("F_Y_MULTIPLAYER");
-  return h;
+struct Skin {const char* model;const char* label;};
+constexpr Skin skins[]={{"M_Y_MULTIPLAYER","MP Male"},{"F_Y_MULTIPLAYER","MP Female"},{"player","Protagonist (IV: Niko)"},{"M_Y_COP","Patrol officer"},{"M_Y_STREET_01","Street NPC"},{"F_Y_BUSINESS_01","Business NPC"}};
+int skin_index(std::uint32_t model) {
+  for(int i=0;i<static_cast<int>(std::size(skins));++i) if(n::GetHashKey(skins[i].model)==model)return i;
+  return -1;
 }
 
 n::Ped player_ped() {
@@ -68,7 +67,7 @@ void apply(n::Ped ped, const Character& c) {
 
 Character from_ped(n::Ped ped) {
   Character c;
-  c.female = n::GetCharModel(ped) == female_hash();
+  c.skin=static_cast<std::uint8_t>(std::max(0,skin_index(n::GetCharModel(ped))));
   for (int comp = 0; comp < kComponents; ++comp) {
     c.drawable[comp] = static_cast<std::uint8_t>(n::GetCharDrawableVariation(ped, comp));
     c.texture[comp] = static_cast<std::uint8_t>(n::GetCharTextureVariation(ped, comp));
@@ -82,7 +81,7 @@ void save_file() {
     WritePrivateProfileStringW(L"Character", key.c_str(), std::to_wstring(v).c_str(), g_ini.c_str());
   };
   put(L"Configured", 1);
-  put(L"Female", g_saved.female);
+  put(L"Skin",g_saved.skin);
   for (int i = 0; i < kComponents; ++i) {
     put(L"Drawable" + std::to_wstring(i), g_saved.drawable[i]);
     put(L"Texture" + std::to_wstring(i), g_saved.texture[i]);
@@ -101,6 +100,9 @@ Character g_draft;
 Want g_want = Want::None;
 bool g_seed = false;       // after the next model swap, take the model's default look as the draft
 bool g_dirty = false;      // rows changed by themselves
+bool g_host_session=false;
+std::uint32_t g_host_original=0;
+std::array<std::uint8_t,n::kPedComponents> g_host_draw{},g_host_tex{};
 bool g_joined_ped = false; // set by tick: our ped is the joiner's (a session is live)
 // What the player wore when the editor opened (restored by Back / after Save outside a session).
 std::uint32_t g_open_model = 0;
@@ -127,9 +129,7 @@ bool settle() {
   switch (g_want) {
     case Want::Draft:
       if (g_seed) {
-        const bool female = g_draft.female;
         g_draft = from_ped(ped);
-        g_draft.female = female;
         g_seed = false;
       } else {
         apply(ped, g_draft);
@@ -160,7 +160,7 @@ std::vector<RowDef> build_rows() {
     rows.push_back({Kind::Loading, 0, "Loading..."});
     return rows;
   }
-  rows.push_back({Kind::Model, 0, std::format("Model: {}", g_draft.female ? "Female" : "Male")});
+  rows.push_back({Kind::Model, 0, std::format("Model: {}", skins[g_draft.skin].label)});
   for (int c = 0; c < kComponents; ++c) {
     const std::uint32_t drawables = n::GetNumberOfCharDrawableVariations(ped, c);
     if (drawables > 1)
@@ -195,10 +195,12 @@ DWORD g_last_send = 0;
 
 void send_own(net::Session& net) {
   net::Writer w;
-  w.put(kMsg).put(std::uint8_t{0}).put(model_hash(g_saved));
-  for (int i = 0; i < kComponents; ++i) w.put(g_saved.drawable[i]);
-  for (int i = 0; i < kComponents; ++i) w.put(g_saved.texture[i]);
-  for (int i = 0; i < kProps; ++i) w.put(g_saved.prop[i]);
+  const auto ped=player_ped();if (!ped || n::GetCharModel(ped)!=model_hash(g_saved)) return;
+  const auto worn=from_ped(ped); // shops can change clothes without opening the phone editor
+  w.put(kMsg).put(std::uint8_t{0}).put(model_hash(worn));
+  for (int i = 0; i < kComponents; ++i) w.put(worn.drawable[i]);
+  for (int i = 0; i < kComponents; ++i) w.put(worn.texture[i]);
+  for (int i = 0; i < kProps; ++i) w.put(static_cast<std::int8_t>(n::GetCharPropIndex(ped,i)));
   for (int i = 0; i < kProps; ++i) w.put(g_saved.prop_tex[i]);
   net.send_game(std::move(w.data()), true);
 }
@@ -213,7 +215,7 @@ void configure(const std::filesystem::path& plugin_dir) {
     return static_cast<int>(GetPrivateProfileIntW(L"Character", key.c_str(), def, g_ini.c_str()));
   };
   if (!get(L"Configured", 0)) return;
-  g_saved.female = get(L"Female", 0) != 0;
+  g_saved.skin=static_cast<std::uint8_t>(std::clamp(get(L"Skin",get(L"Female",0)!=0),0,static_cast<int>(std::size(skins))-1));
   for (int i = 0; i < kComponents; ++i) {
     g_saved.drawable[i] = static_cast<std::uint8_t>(std::clamp(get(L"Drawable" + std::to_wstring(i), 0), 0, 255));
     g_saved.texture[i] = static_cast<std::uint8_t>(std::clamp(get(L"Texture" + std::to_wstring(i), 0), 0, 255));
@@ -227,7 +229,7 @@ void configure(const std::filesystem::path& plugin_dir) {
 
 bool configured() { return g_configured; }
 
-std::uint32_t model_hash(const Character& c) { return c.female ? female_hash() : male_hash(); }
+std::uint32_t model_hash(const Character& c) { return n::GetHashKey(skins[c.skin].model); }
 
 std::uint32_t joiner_model(std::uint32_t fallback) { return g_configured ? model_hash(g_saved) : fallback; }
 
@@ -247,9 +249,13 @@ bool editor_open() {
     g_open_drawable[c] = static_cast<std::uint8_t>(n::GetCharDrawableVariation(ped, c));
     g_open_texture[c] = static_cast<std::uint8_t>(n::GetCharTextureVariation(ped, c));
   }
+  if (g_host_session && !g_host_original) {
+    g_host_original=g_open_model;
+    std::copy_n(g_open_drawable,n::kPedComponents,g_host_draw.begin());std::copy_n(g_open_texture,n::kPedComponents,g_host_tex.begin());
+  }
   g_draft = g_configured ? g_saved : Character{};
   g_seed = !g_configured;
-  if (!g_configured) g_draft.female = g_open_model == female_hash();
+  if (!g_configured) g_draft.skin=static_cast<std::uint8_t>(std::max(0,skin_index(g_open_model)));
   g_editing = true;
   g_want = Want::Draft;
   settle();
@@ -267,7 +273,7 @@ void editor_close(bool save) {
     g_configured = true;
     ++g_version;
     save_file();
-    log::info("Character: saved ({}, hat {}, glasses {})", g_saved.female ? "female" : "male", g_saved.prop[0],
+    log::info("Character: saved ({}, hat {}, glasses {})", skins[g_saved.skin].label, g_saved.prop[0],
               g_saved.prop[1]);
     // In a session the ped keeps the new look; otherwise the player goes back to who they were.
     g_want = g_joined_ped ? Want::Draft : Want::Original;
@@ -291,9 +297,14 @@ void editor_activate(int row) {
   const int i = r.index;
   switch (r.kind) {
     case Kind::Model: {
-      const bool female = !g_draft.female;
+      auto next=g_draft.skin;
+      for(unsigned step=0;step<std::size(skins);++step) {
+        next=static_cast<std::uint8_t>((next+1)%std::size(skins));
+        const auto h=n::GetHashKey(skins[next].model);
+        if(n::IsModelInCdimage(h) && n::IsThisModelAPed(h)) break;
+      }
       g_draft = Character{};
-      g_draft.female = female;
+      g_draft.skin = next;
       g_seed = true; // the other model's default look becomes the draft
       g_want = Want::Draft;
       settle();
@@ -336,10 +347,15 @@ void editor_activate(int row) {
 bool editor_take_dirty() { return std::exchange(g_dirty, false); }
 
 void tick(const Frame& f, net::Session& net) {
-  g_joined_ped = f.joiner_active;
+  const bool host=f.in_session && f.my_id==net::kHostId;
+  if (!host && g_host_session && g_host_original) {
+    g_open_model=g_host_original;g_host_original=0;g_editing=false;g_want=Want::Original;
+    std::copy(g_host_draw.begin(),g_host_draw.end(),g_open_drawable);std::copy(g_host_tex.begin(),g_host_tex.end(),g_open_texture);
+  }
+  g_host_session=host;g_joined_ped=f.joiner_active || host;
   if (g_want != Want::None) settle();
 
-  const bool active = f.in_session && f.joiner_active && g_configured && !g_editing;
+  const bool active=f.in_session && g_joined_ped && g_configured && !g_editing;
   if (!active) {
     g_was_active = false;
     return;
@@ -356,8 +372,8 @@ void on_message(const net::GameMessage& m) {
   std::uint32_t model;
   Character c;
   if (!r.get(type) || !r.get(sender) || !r.get(model)) return;
-  if (model != male_hash() && model != female_hash()) return;
-  c.female = model == female_hash();
+  const auto skin=skin_index(model);if (skin<0) return;
+  c.skin=static_cast<std::uint8_t>(skin);
   for (int i = 0; i < kComponents; ++i)
     if (!r.get(c.drawable[i])) return;
   for (int i = 0; i < kComponents; ++i)
@@ -369,7 +385,7 @@ void on_message(const net::GameMessage& m) {
   RemoteChar& rc = g_remote[m.from];
   if (rc.ch == c) return;
   rc.ch = c, rc.dirty = true;
-  log::info("Character: player #{} is {}", m.from, c.female ? "female" : "male");
+  log::info("Character: player #{} is {}", m.from, skins[c.skin].label);
 }
 
 void on_puppet(std::uint8_t id, n::Ped ped) {

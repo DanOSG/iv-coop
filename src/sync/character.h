@@ -23,7 +23,7 @@ constexpr int kComponents = 9; // head, uppr, lowr, suse, hand, feet, jacket, ha
 constexpr int kProps = 2;      // hat, glasses
 
 struct Character {
-  bool female = false;
+  std::uint8_t skin=0; // stable allowlist index; 0/1 migrate the older Male/Female setting
   std::uint8_t drawable[kComponents] = {};
   std::uint8_t texture[kComponents] = {};
   std::int8_t prop[kProps] = {-1, -1}; // -1: none

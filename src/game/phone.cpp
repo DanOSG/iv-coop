@@ -259,10 +259,11 @@ void fix_main_menu(std::int32_t* st) {
     // The list's capacity is the script's array size: show as many settings as fit (plus Back).
     const std::int32_t shown = std::min<std::int32_t>(session_settings::count(), cap - 1);
     const std::int32_t n = shown + 1;
-    if (!g_menu_dirty && count == n && st[kSlotArray + 1] == kIdFirstSetting) return;
+    const int traffic=session_settings::count()-1;
+    if (!g_menu_dirty && count==n && st[kSlotArray+1]==kIdFirstSetting+traffic) return;
     std::vector<std::string> keys;
-    for (int i = 0; i < shown; ++i) keys.push_back(session_settings::label_key(i));
-    for (int i = 0; i < shown; ++i) write_item(st, i, kIdFirstSetting + i, keys[i].c_str());
+    for(int row=0;row<shown;++row) keys.push_back(session_settings::label_key(row ? row-1 : traffic));
+    for(int row=0;row<shown;++row) write_item(st,row,kIdFirstSetting+(row ? row-1 : traffic),keys[row].c_str());
     write_item(st, n - 1, kIdBack, "IVC_BACK");
     st[kSlotCount] = n;
     rebuild_display(st, g_menu_dirty ? g_menu_cursor : 0);
@@ -289,7 +290,7 @@ void fix_main_menu(std::int32_t* st) {
     static const Item kIdle[] = {{kIdHost, "IVC_HOST"},       {kIdJoin, "IVC_JOIN"},         {kIdInvade, "IVC_INVADE"},
                                 {kIdCharacter, "IVC_CHARACTER"}, {kIdSettings, "IVC_SETTINGS"}, {kIdLogs, "IVC_LOGS"}};
     static const Item kInvading[] = {{kIdLeave, "IVC_LEAVE"}, {kIdLogs, "IVC_LOGS"}};
-    static const Item kHosting[] = {{kIdSettings, "IVC_SETTINGS"}, {kIdLeave, "IVC_LEAVE"}, {kIdLogs, "IVC_LOGS"}};
+    static const Item kHosting[] = {{kIdSettings, "IVC_SETTINGS"}, {kIdCharacter,"IVC_CHARACTER"}, {kIdLeave, "IVC_LEAVE"}, {kIdLogs, "IVC_LOGS"}};
     static const Item kJoined[] = {{kIdGoToHost, "IVC_GOTOHOST"}, {kIdCharacter, "IVC_CHARACTER"},
                                  {kIdLeave, "IVC_LEAVE"}, {kIdLogs, "IVC_LOGS"}};
     std::span<const Item> items = g_role == Role::Joiner    ? std::span<const Item>(kJoined)

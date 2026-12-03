@@ -229,7 +229,8 @@ bool is_story_script(const std::string& name) {
   // helicopter, and it runs parachute_player, the player's own parachute); the episodes' stat trackers; street vendors
   // (nutvendor, burgervendor, magvendor don't match the ini's vendor*); TBoGT's nightclub dancing, which a local
   // nightclub script starts after taking the player's control away; base jumps, each player with their own score.
-  static const char* kAlwaysLocal[] = {"spcellphone*", "parachute*", "*stattracker", "*vendor", "dancing", "basejump*"};
+  static const char* kAlwaysLocal[] = {"spcellphone*", "parachute*", "*stattracker", "*vendor", "dancing", "basejump*",
+      "binco_brook_s", "modo_manhat_5", "perseus_manhat_8", "ambwardrobe"};
   for (const char* p : kAlwaysLocal)
     if (wildcard(p, name)) return false;
   for (const auto& p : g_cfg.local_scripts)

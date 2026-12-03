@@ -30,6 +30,7 @@ struct Settings {
   bool scenes_watch = true;   // host's scripted-camera scenes: joiners see the host's camera (off: their own); they always keep control
   bool invasions = false;     // other groups may invade while the host is on a mission or has 3+ stars (M11)
   bool ambient_sync = true;   // DPatch 2: bounded host-authoritative shared population
+  std::uint8_t car_budget=40; // ambient traffic including the police reservation, not mission/player vehicles
   bool operator==(const Settings&) const = default;
 };
 
