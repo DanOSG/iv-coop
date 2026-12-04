@@ -5,6 +5,8 @@
 #include <MinHook.h>
 
 #include <cmath>
+#include <utility>
+#include <vector>
 
 #include "core/log.h"
 
@@ -109,14 +111,49 @@ void install() {
        "the draw list copies");
 }
 
+namespace {
+// What the player carries, kept across a model change: CHANGE_PLAYER_MODEL builds a new ped, which starts with nothing
+// and full health. Weapon ids go up to the episodes' (TLAD/TBoGT add theirs after IV's 1-20).
+constexpr std::uint32_t kHasCharGotWeapon = 0x11F759DE, kMaxWeaponId = 60;
+struct Loadout {
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> weapons; // id, ammo
+  std::uint32_t current = 0, health = 0, armour = 0;
+};
+
+Loadout read_loadout(n::Ped ped) {
+  Loadout l;
+  for (std::uint32_t w = 1; w <= kMaxWeaponId; ++w)
+    if (n::invoke<bool>(kHasCharGotWeapon, ped, w)) l.weapons.push_back({w, n::GetAmmoInCharWeapon(ped, w)});
+  l.current = n::GetCurrentCharWeapon(ped);
+  l.health = n::GetCharHealth(ped), l.armour = n::GetCharArmour(ped);
+  return l;
+}
+
+void restore_loadout(n::Ped ped, const Loadout& l) {
+  for (const auto& [w, ammo] : l.weapons) {
+    if (!n::invoke<bool>(kHasCharGotWeapon, ped, w)) n::GiveWeaponToChar(ped, w, ammo);
+    else n::SetCharAmmo(ped, w, ammo);
+  }
+  if (l.current) n::SetCurrentCharWeapon(ped, l.current);
+  if (l.health) n::SetCharHealth(ped, l.health);
+  if (const std::uint32_t a = n::GetCharArmour(ped); l.armour > a) n::AddArmourToChar(ped, l.armour - a);
+}
+} // namespace
+
 bool change_player_model(n::Player player, std::uint32_t model) {
   const n::Ped ped = n::GetPlayerChar(player);
   if (!ped || !n::DoesCharExist(ped)) return false;
   g_pending = model;
   if (GetTickCount() - g_jumped_at < kQuietMs) return false; // let a teleport settle first
   // The player stays visible: hiding it first left TBoGT's facial blend shapes of the old ped registered (see the header).
+  const Loadout loadout = read_loadout(ped);
   n::ChangePlayerModel(player, model);
   g_pending = 0, g_swapped_at = GetTickCount();
+  if (const n::Ped swapped = n::GetPlayerChar(player); swapped && n::DoesCharExist(swapped)) {
+    restore_loadout(swapped, loadout);
+    log::info("Model swap: now 0x{:08X}; kept {} weapon(s), health {}, armour {}", model, loadout.weapons.size(),
+              loadout.health, loadout.armour);
+  }
   return true;
 }
 

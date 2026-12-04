@@ -30,6 +30,7 @@ struct Settings {
   bool scenes_watch = true;   // host's scripted-camera scenes: joiners see the host's camera (off: their own); they always keep control
   bool invasions = false;     // other groups may invade while the host is on a mission or has 3+ stars (M11)
   bool ambient_sync = false;  // city peds and traffic near several players are shared (off until proven in play)
+  std::uint8_t ambient_level = 2; // with ambient_sync: how much is shared, 1 (Low) .. 4 (Max); see ambient_cars()
   bool operator==(const Settings&) const = default;
 };
 
@@ -39,6 +40,13 @@ constexpr std::uint8_t kMsg = 44;
 const Settings& current();
 inline bool targeting_allowed() { return current().friendly_fire == FriendlyFire::On; }
 inline bool damage_allowed() { return current().friendly_fire != FriendlyFire::Off; }
+// Ambient sync's budget: shared cars (Low 8, Mid 12, High 20, Max 32), and peds (drivers included) four more.
+inline std::size_t ambient_cars() {
+  constexpr std::size_t kCars[] = {8, 12, 20, 32};
+  const std::uint8_t l = current().ambient_level;
+  return kCars[l >= 1 && l <= 4 ? l - 1 : 1];
+}
+inline std::size_t ambient_peds() { return ambient_cars() + 4; }
 
 // Loads our own settings (iv-coop.ini [Session]). Once, at startup.
 void load(const std::filesystem::path& ini);

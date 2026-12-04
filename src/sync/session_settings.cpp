@@ -43,6 +43,7 @@ void save() {
   put(L"PartnerBlips", g_own.partner_blips);
   put(L"ScenesWatch", g_own.scenes_watch);
   put(L"AmbientSync", g_own.ambient_sync);
+  put(L"AmbientLevel", g_own.ambient_level);
   put(L"Invasions", g_own.invasions);
 }
 
@@ -59,7 +60,7 @@ struct Entry {
 // Labels fit one phone line (about 19 characters with the value).
 constexpr Entry kEntries[] = {{"Team fire", 3},  {"Revive", 2},       {"Shared pay", 2},
                               {"Radio sync", 2}, {"Weather sync", 2}, {"Partner blips", 2}, {"Scenes", 2},
-                              {"Ambient sync", 2}, {"Invasions", 2}};
+                              {"Ambient sync", 5}, {"Invasions", 2}};
 
 int value_of(const Settings& s, int i) {
   switch (i) {
@@ -70,7 +71,7 @@ int value_of(const Settings& s, int i) {
     case 4: return s.world_sync;
     case 5: return s.partner_blips;
     case 6: return s.scenes_watch;
-    case 7: return s.ambient_sync;
+    case 7: return s.ambient_sync ? s.ambient_level : 0; // Off, then Low .. Max
     default: return s.invasions;
   }
 }
@@ -84,7 +85,10 @@ void set_value(Settings& s, int i, int v) {
     case 4: s.world_sync = v != 0; break;
     case 5: s.partner_blips = v != 0; break;
     case 6: s.scenes_watch = v != 0; break;
-    case 7: s.ambient_sync = v != 0; break;
+    case 7:
+      s.ambient_sync = v != 0;
+      if (v) s.ambient_level = static_cast<std::uint8_t>(v);
+      break;
     default: s.invasions = v != 0; break;
   }
 }
@@ -92,6 +96,10 @@ void set_value(Settings& s, int i, int v) {
 std::string value_text(int i, int v) {
   if (i == 0) return ff_name(static_cast<FriendlyFire>(v));
   if (i == 6) return v ? "Host cam" : "Own cam";
+  if (i == 7) {
+    constexpr const char* kLevels[] = {"Off", "Low", "Mid", "High", "Max"};
+    return kLevels[v >= 0 && v <= 4 ? v : 0];
+  }
   return v ? "On" : "Off";
 }
 
@@ -114,6 +122,8 @@ void load(const std::filesystem::path& ini) {
   g_own.partner_blips = get(L"PartnerBlips", d.partner_blips) != 0;
   g_own.scenes_watch = get(L"ScenesWatch", d.scenes_watch) != 0;
   g_own.ambient_sync = get(L"AmbientSync", d.ambient_sync) != 0;
+  const int level = get(L"AmbientLevel", d.ambient_level);
+  g_own.ambient_level = static_cast<std::uint8_t>(level >= 1 && level <= 4 ? level : d.ambient_level);
   g_own.invasions = get(L"Invasions", d.invasions) != 0;
   save(); // writes defaults so the section is there to edit
 }
@@ -150,7 +160,9 @@ void tick(bool in_session, bool hosting, net::Session& net) {
   if (!g_force_send && g_own == g_sent && now - g_last_send < kSendMs) return;
   g_force_send = false, g_sent = g_own, g_last_send = now;
   net::Writer w;
-  w.put(kMsg).put(std::uint8_t{0}).put(static_cast<std::uint8_t>(g_own.friendly_fire)).put(pack_flags(g_own));
+  // The ambient level goes last: older versions read the first four bytes and ignore it.
+  w.put(kMsg).put(std::uint8_t{0}).put(static_cast<std::uint8_t>(g_own.friendly_fire)).put(pack_flags(g_own))
+      .put(g_own.ambient_level);
   net.send_game(std::move(w.data()), true);
 }
 
@@ -163,6 +175,7 @@ void on_message(const net::GameMessage& m) {
   s.friendly_fire = static_cast<FriendlyFire>(ff);
   s.downed = flags & 1, s.shared_payouts = flags & 2, s.radio_sync = flags & 4, s.world_sync = flags & 8,
   s.partner_blips = flags & 16, s.scenes_watch = flags & 32, s.ambient_sync = flags & 64, s.invasions = flags & 128;
+  if (std::uint8_t level = 0; r.get(level) && level >= 1 && level <= 4) s.ambient_level = level; // older hosts: Mid
   if (!g_have_host || !(s == g_host)) log::info("Settings: the host's: friendly fire {}, flags {:#x}", ff_name(s.friendly_fire), flags);
   g_host = s, g_have_host = true;
 }

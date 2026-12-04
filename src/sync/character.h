@@ -1,8 +1,8 @@
 #pragma once
 // MP-style character creator (ARCHITECTURE, M9).
 //
-// A character is a model (M_Y_MULTIPLAYER or F_Y_MULTIPLAYER), a drawable + texture for components 0..8, and
-// two props (hat, glasses). It is saved per user in plugins/iv-coop/character.ini and worn by the joiner's own
+// A character is a model (a "look": M_Y_MULTIPLAYER, F_Y_MULTIPLAYER, or one of a short list of ordinary city
+// peds), a drawable + texture for components 0..8, and two props (hat, glasses). It is saved per user in plugins/iv-coop/character.ini and worn by the joiner's own
 // ped (instead of the plain joiner_model), edited from the phone (Multiplayer > Character) with a live preview
 // on the player's own ped, and sent to the other players (message 61) so each machine dresses that player's
 // copy the same way.
@@ -23,7 +23,7 @@ constexpr int kComponents = 9; // head, uppr, lowr, suse, hand, feet, jacket, ha
 constexpr int kProps = 2;      // hat, glasses
 
 struct Character {
-  bool female = false;
+  std::uint8_t look = 0; // index into the looks (character.cpp): 0 male, 1 female (the multiplayer models), then peds
   std::uint8_t drawable[kComponents] = {};
   std::uint8_t texture[kComponents] = {};
   std::int8_t prop[kProps] = {-1, -1}; // -1: none

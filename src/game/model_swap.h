@@ -20,7 +20,8 @@ namespace ivc::model_swap {
 
 // Once, at startup: the guards above.
 void install();
-// Game thread. false: not yet (keep calling each frame); true: the player now wears `model` (it must be loaded).
+// Game thread. false: not yet (keep calling each frame); true: the player now wears `model` (it must be loaded). The
+// new ped keeps the old one's weapons, ammo, weapon in hand, health and armour.
 bool change_player_model(natives::Player player, std::uint32_t model);
 // Game thread, every frame: notices the player jumping; logs what the guards skipped.
 void tick();

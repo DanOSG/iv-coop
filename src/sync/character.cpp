@@ -27,14 +27,39 @@ Character g_saved;
 bool g_configured = false;
 std::uint32_t g_version = 0; // bumped on every save (the sender resends)
 
-std::uint32_t male_hash() {
-  static const std::uint32_t h = n::GetHashKey("M_Y_MULTIPLAYER");
-  return h;
+// The models a character can be: the two multiplayer models, then ordinary city peds (no police, medics or firemen,
+// which the game's dispatch treats specially; not the protagonist, whose model can't be spawned as a plain ped for the
+// cutscene double). A look whose model isn't in the current episode's image is skipped in the editor and replaced
+// by M_Y_MULTIPLAYER when playing (sync/remote_players).
+struct Look {
+  const char* model;
+  const char* name; // the editor's "Model:" value
+};
+constexpr Look kLooks[] = {
+    {"M_Y_MULTIPLAYER", "Male"},     {"F_Y_MULTIPLAYER", "Female"},     {"M_Y_Bronx_01", "Bronx"},
+    {"M_Y_street_01", "Street"},     {"M_Y_Streetblk_02", "Uptown"},    {"M_Y_Streetpunk_02", "Punk"},
+    {"M_Y_business_02", "Business"}, {"M_M_business_02", "Executive"}, {"M_O_street_01", "Old timer"},
+    {"M_Y_bouncer_01", "Bouncer"},   {"M_Y_GBik_Hi_01", "Biker"},       {"M_Y_GMaf_Hi_01", "Mobster"},
+    {"M_M_GRu2_Hi_01", "Russian"},   {"F_Y_street_02", "Woman"},        {"F_Y_street_05", "Street F"},
+    {"F_Y_Business_01", "Business F"}};
+constexpr int kLookCount = static_cast<int>(std::size(kLooks));
+
+std::uint32_t look_hash(int look) {
+  static std::uint32_t hashes[kLookCount] = {};
+  if (look < 0 || look >= kLookCount) look = 0;
+  if (!hashes[look]) hashes[look] = n::GetHashKey(kLooks[look].model);
+  return hashes[look];
 }
-std::uint32_t female_hash() {
-  static const std::uint32_t h = n::GetHashKey("F_Y_MULTIPLAYER");
-  return h;
+int look_of(std::uint32_t model) {
+  for (int i = 0; i < kLookCount; ++i)
+    if (look_hash(i) == model) return i;
+  return -1;
 }
+bool look_available(int look) {
+  const std::uint32_t h = look_hash(look);
+  return n::IsModelInCdimage(h) && n::IsThisModelAPed(h);
+}
+std::uint32_t female_hash() { return look_hash(1); }
 
 n::Ped player_ped() {
   const n::Ped p = n::GetPlayerChar(n::GetPlayerId());
@@ -68,7 +93,7 @@ void apply(n::Ped ped, const Character& c) {
 
 Character from_ped(n::Ped ped) {
   Character c;
-  c.female = n::GetCharModel(ped) == female_hash();
+  c.look = static_cast<std::uint8_t>(std::max(0, look_of(n::GetCharModel(ped))));
   for (int comp = 0; comp < kComponents; ++comp) {
     c.drawable[comp] = static_cast<std::uint8_t>(n::GetCharDrawableVariation(ped, comp));
     c.texture[comp] = static_cast<std::uint8_t>(n::GetCharTextureVariation(ped, comp));
@@ -82,7 +107,8 @@ void save_file() {
     WritePrivateProfileStringW(L"Character", key.c_str(), std::to_wstring(v).c_str(), g_ini.c_str());
   };
   put(L"Configured", 1);
-  put(L"Female", g_saved.female);
+  put(L"Look", g_saved.look);
+  put(L"Female", g_saved.look == 1); // read by 0.9.3 and older
   for (int i = 0; i < kComponents; ++i) {
     put(L"Drawable" + std::to_wstring(i), g_saved.drawable[i]);
     put(L"Texture" + std::to_wstring(i), g_saved.texture[i]);
@@ -127,9 +153,9 @@ bool settle() {
   switch (g_want) {
     case Want::Draft:
       if (g_seed) {
-        const bool female = g_draft.female;
+        const std::uint8_t look = g_draft.look;
         g_draft = from_ped(ped);
-        g_draft.female = female;
+        g_draft.look = look;
         g_seed = false;
       } else {
         apply(ped, g_draft);
@@ -160,7 +186,7 @@ std::vector<RowDef> build_rows() {
     rows.push_back({Kind::Loading, 0, "Loading..."});
     return rows;
   }
-  rows.push_back({Kind::Model, 0, std::format("Model: {}", g_draft.female ? "Female" : "Male")});
+  rows.push_back({Kind::Model, 0, std::format("Model: {}", kLooks[g_draft.look < kLookCount ? g_draft.look : 0].name)});
   for (int c = 0; c < kComponents; ++c) {
     const std::uint32_t drawables = n::GetNumberOfCharDrawableVariations(ped, c);
     if (drawables > 1)
@@ -213,7 +239,8 @@ void configure(const std::filesystem::path& plugin_dir) {
     return static_cast<int>(GetPrivateProfileIntW(L"Character", key.c_str(), def, g_ini.c_str()));
   };
   if (!get(L"Configured", 0)) return;
-  g_saved.female = get(L"Female", 0) != 0;
+  const int look = get(L"Look", get(L"Female", 0) != 0 ? 1 : 0);
+  g_saved.look = static_cast<std::uint8_t>(look >= 0 && look < kLookCount ? look : 0);
   for (int i = 0; i < kComponents; ++i) {
     g_saved.drawable[i] = static_cast<std::uint8_t>(std::clamp(get(L"Drawable" + std::to_wstring(i), 0), 0, 255));
     g_saved.texture[i] = static_cast<std::uint8_t>(std::clamp(get(L"Texture" + std::to_wstring(i), 0), 0, 255));
@@ -227,7 +254,7 @@ void configure(const std::filesystem::path& plugin_dir) {
 
 bool configured() { return g_configured; }
 
-std::uint32_t model_hash(const Character& c) { return c.female ? female_hash() : male_hash(); }
+std::uint32_t model_hash(const Character& c) { return look_hash(c.look); }
 
 std::uint32_t joiner_model(std::uint32_t fallback) { return g_configured ? model_hash(g_saved) : fallback; }
 
@@ -249,7 +276,7 @@ bool editor_open() {
   }
   g_draft = g_configured ? g_saved : Character{};
   g_seed = !g_configured;
-  if (!g_configured) g_draft.female = g_open_model == female_hash();
+  if (!g_configured) g_draft.look = g_open_model == female_hash() ? 1 : 0;
   g_editing = true;
   g_want = Want::Draft;
   settle();
@@ -267,8 +294,7 @@ void editor_close(bool save) {
     g_configured = true;
     ++g_version;
     save_file();
-    log::info("Character: saved ({}, hat {}, glasses {})", g_saved.female ? "female" : "male", g_saved.prop[0],
-              g_saved.prop[1]);
+    log::info("Character: saved ({}, hat {}, glasses {})", kLooks[g_saved.look].model, g_saved.prop[0], g_saved.prop[1]);
     // In a session the ped keeps the new look; otherwise the player goes back to who they were.
     g_want = g_joined_ped ? Want::Draft : Want::Original;
   } else {
@@ -291,9 +317,11 @@ void editor_activate(int row) {
   const int i = r.index;
   switch (r.kind) {
     case Kind::Model: {
-      const bool female = !g_draft.female;
+      int look = g_draft.look;
+      do look = (look + 1) % kLookCount; // the next look this episode has
+      while (look != g_draft.look && !look_available(look));
       g_draft = Character{};
-      g_draft.female = female;
+      g_draft.look = static_cast<std::uint8_t>(look);
       g_seed = true; // the other model's default look becomes the draft
       g_want = Want::Draft;
       settle();
@@ -356,8 +384,9 @@ void on_message(const net::GameMessage& m) {
   std::uint32_t model;
   Character c;
   if (!r.get(type) || !r.get(sender) || !r.get(model)) return;
-  if (model != male_hash() && model != female_hash()) return;
-  c.female = model == female_hash();
+  const int look = look_of(model); // only models from our list, whatever a packet says
+  if (look < 0) return;
+  c.look = static_cast<std::uint8_t>(look);
   for (int i = 0; i < kComponents; ++i)
     if (!r.get(c.drawable[i])) return;
   for (int i = 0; i < kComponents; ++i)
@@ -369,7 +398,7 @@ void on_message(const net::GameMessage& m) {
   RemoteChar& rc = g_remote[m.from];
   if (rc.ch == c) return;
   rc.ch = c, rc.dirty = true;
-  log::info("Character: player #{} is {}", m.from, c.female ? "female" : "male");
+  log::info("Character: player #{} is {}", m.from, kLooks[c.look].model);
 }
 
 void on_puppet(std::uint8_t id, n::Ped ped) {

@@ -6,6 +6,7 @@
 #include <set>
 
 #include "core/log.h"
+#include "sync/session_settings.h"
 
 namespace ivc::sync::ambient {
 namespace n = natives;
@@ -14,7 +15,6 @@ namespace {
 constexpr float kRegisterM = 60.0f;    // an entity must be this close to the host and to a partner
 constexpr float kReleaseM = 90.0f;     // ...and is released once fewer than two players are within this
 constexpr float kPartnerMaxM = 130.0f; // partners further apart than this share no zone
-constexpr std::size_t kMaxPeds = 16, kMaxCars = 12;
 constexpr std::uint32_t kScanMs = 700;
 constexpr int kMaxNewPerScan = 3;
 constexpr int kPedTries = 4, kCarTries = 3;
@@ -166,7 +166,10 @@ void host_scan(Ctx& c, std::uint8_t my_id, net::Session& net) {
       if (!free_car(c, v) || !in_zone(n::GetCarCoordinates(v))) continue;
       // Only moving traffic: a car with an ordinary driver (parked cars are static and numerous).
       const n::Ped driver = n::GetDriverOfCar(v);
-      if (!free_ped(c, driver) || count_of(EntityType::Ped) + 1 > kMaxPeds || count_of(EntityType::Vehicle) >= kMaxCars) continue;
+      // The budget is the host's Co-op Settings > Ambient sync level (Low .. Max).
+      if (!free_ped(c, driver) || count_of(EntityType::Ped) + 1 > session_settings::ambient_peds() ||
+          count_of(EntityType::Vehicle) >= session_settings::ambient_cars())
+        continue;
       const std::uint32_t car_model = n::GetCarModel(v), ped_model = n::GetCharModel(driver);
       if (!car_model || !ped_model) continue;
       track(c, net, v, EntityType::Vehicle, car_model); // car first, so the driver's copy can be seated
@@ -175,7 +178,7 @@ void host_scan(Ctx& c, std::uint8_t my_id, net::Session& net) {
     }
     for (int i = 0; i < kPedTries && added < kMaxNewPerScan; ++i) {
       const n::Ped p = random_ped(mid, kRegisterM + 20.0f);
-      if (!free_ped(c, p) || n::IsCharInAnyCar(p) || count_of(EntityType::Ped) >= kMaxPeds) continue;
+      if (!free_ped(c, p) || n::IsCharInAnyCar(p) || count_of(EntityType::Ped) >= session_settings::ambient_peds()) continue;
       if (!in_zone(n::GetCharCoordinates(p))) continue;
       const std::uint32_t model = n::GetCharModel(p);
       if (!model) continue;

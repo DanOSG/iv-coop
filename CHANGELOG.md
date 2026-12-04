@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0
+
+- **More characters:** Multiplayer > Character > Model now offers ordinary city looks as well as the multiplayer
+  man and woman: street, uptown, punk, business, executive, old timer, bouncer, biker, mobster, Russian, and three
+  women. Every outfit, hat and glasses option still applies. A look the current episode doesn't have is skipped.
+- **Your weapons stay with you** when your character changes (joining, leaving, or switching looks): weapons, ammo,
+  the one in your hand, health and armour carry over.
+- **Shared traffic amount:** Co-op Settings > Ambient sync is now Off / Low / Mid / High / Max (8, 12, 20 or 32
+  shared cars). Mid is the old amount. Players on 0.9.3 joining a 0.10.0 host get Mid.
+
 ## 0.9.3
 
 Fixes for the bugs testers reported (thank you!):

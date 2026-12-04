@@ -61,10 +61,11 @@ same episode as the host. If you are in a different one, the mod tells you which
 
 ### Your character and the host settings
 
-- **Character:** choose male or female and any clothes, hat or glasses, with a live preview. Everyone sees your look.
+- **Character:** choose a look (the multiplayer man or woman, or one of a dozen city characters) and any clothes,
+  hat or glasses, with a live preview. Everyone sees your look, and you keep your weapons when it changes.
 - **Co-op Settings** (decided by the host): Team fire (Off / On / No aim), Revive, Shared pay, Radio sync, Weather
-  sync, Partner blips, Scenes (host camera or your own), Ambient sync (shared pedestrians and traffic, off by
-  default) and Invasions.
+  sync, Partner blips, Scenes (host camera or your own), Ambient sync (shared pedestrians and traffic: Off by
+  default, then Low, Mid, High or Max for how much is shared) and Invasions.
 
 ### Activities
 
