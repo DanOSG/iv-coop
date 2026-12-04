@@ -264,6 +264,10 @@ n::Ped acquire(const n::Vector3& at, float heading, std::uint32_t model) {
   return 0;
 }
 
+void wake(n::Ped ped, const n::Vector3& at, float heading) {
+  if (owns(ped) && n::DoesCharExist(ped)) place(ped, at, heading);
+}
+
 void release(n::Ped ped) {
   for (std::uint32_t i = 0; i < kSlots; ++i) {
     Slot& s = g_slots[i];

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.3
+
+Fixes for the bugs testers reported (thank you!):
+
+- Fixed a crash on the joining player's side the moment a story cutscene started (#1, seen in Roman's mission
+  "Three's a Crowd").
+- A mission car the host drives no longer shows up twice for friends, one copy clipping under the other (#4).
+- Alt-Tabbing (or anything else that pauses the game for a moment) no longer drops friends from the session when
+  playing over Steam (#3).
+- After rejoining, the other players are visible and solid again (they could be invisible, and couldn't be hit or
+  interacted with) (#3).
+- Shooting a friend's car now damages it: burst tyres, broken windows and lost health show for everyone (#5).
+- Lower ping over Steam: the connection no longer waits on the game's frame rate (#6).
+
+Shared traffic is still off by default (Co-op Settings > Ambient sync), so each player's traffic is their own unless
+the host turns it on.
+
 ## 0.9.2
 
 Sorry for the quiet few weeks: GTA 6 came out and I was busy playing it. Back on this now, and thanks to everyone who

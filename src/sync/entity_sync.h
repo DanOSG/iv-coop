@@ -81,6 +81,9 @@ class EntitySync {
   std::optional<std::uint32_t> id_for_handle(natives::Handle handle) const;
   // Our local copy of a networked entity (0 if unknown or not spawned yet).
   natives::Handle handle_for_id(std::uint32_t id) const;
+  // A vehicle entity we follow (not simulate) whose copy has `model` and is within `radius` m of `at`: the car a remote
+  // player is driving, when it is a story entity (sync/vehicle_sync adopts it rather than spawning a second one).
+  std::optional<std::uint32_t> follower_vehicle_near(std::uint32_t model, const natives::Vector3& at, float radius) const;
   // The ped driver of a follower copy (null for other entities, or before it exists).
   Puppet* driver_for_id(std::uint32_t id);
   void host_delete_all(net::Session& net); // removes every networked entity everywhere

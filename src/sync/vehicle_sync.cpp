@@ -149,6 +149,11 @@ void VehicleSync::drive(Remote& r, const VehicleState& t, std::uint32_t now_ms) 
 }
 
 void VehicleSync::despawn(Remote& r, n::Ped me) {
+  if (r.adopted) { // an entity's copy: entity sync takes it back, it isn't ours to delete
+    if (release) release(r.adopted);
+    r.adopted = 0, r.handle = 0;
+    return;
+  }
   if (r.handle && n::DoesVehicleExist(r.handle)) {
     if (me && n::IsCharInCar(me, r.handle)) {
       n::WarpCharFromCarToCoord(me, n::GetCarCoordinates(r.handle)); // never delete a car we sit in
@@ -168,9 +173,20 @@ void VehicleSync::update_remote(std::uint32_t now_ms, n::Ped me) {
       continue;
     }
     if (auto t = r.interp.sample(now_ms)) {
-      if (r.handle && !n::DoesVehicleExist(r.handle)) r.handle = 0; // the game removed it
+      if (r.handle && !n::DoesVehicleExist(r.handle)) { // the game (or entity sync) removed it
+        if (r.adopted && release) release(r.adopted);
+        r.handle = 0, r.adopted = 0;
+      }
       if (!r.handle || r.model != t->model) {
         if (r.handle) despawn(r, me);
+        if (const auto a = adopt ? adopt(t->model, {t->x, t->y, t->z}) : std::nullopt) {
+          r.handle = a->handle, r.adopted = a->entity_id, r.model = t->model;
+          std::memset(r.colour, -1, 4);
+          log::info("Vehicle 0x{:08X} (owner {}): driving story entity {}'s copy, handle {}", it->first, r.owner,
+                    a->entity_id, r.handle);
+        }
+      }
+      if (!r.handle || r.model != t->model) {
         n::RequestModel(t->model);
         if (n::HasModelLoaded(t->model)) {
           r.handle = n::CreateCar(t->model, {t->x, t->y, t->z});
@@ -178,16 +194,92 @@ void VehicleSync::update_remote(std::uint32_t now_ms, n::Ped me) {
           if (r.handle) {
             r.model = t->model;
             std::memset(r.colour, -1, 4);
-            n::SetCarCanBeDamaged(r.handle, false); // owner decides damage
+            n::SetCarCanBeDamaged(r.handle, true); // our hits show here and go to the owner (detect_hits)
             n::SetCarEngineOn(r.handle, true, true);
             log::info("Vehicle 0x{:08X} (owner {}): stand-in spawned, handle {} model 0x{:08X}", it->first, r.owner,
                       r.handle, t->model);
           }
         }
       }
-      if (r.handle) drive(r, *t, now_ms);
+      if (r.handle) {
+        if (!r.adopted) detect_hits(it->first, r, me);
+        drive(r, *t, now_ms);
+        r.health_seen = n::GetCarHealth(r.handle);
+      }
     }
     ++it;
+  }
+}
+
+namespace {
+constexpr std::uint32_t kTyres[] = {0, 1, 4, 5}; // wheels every car has (as sync/vehicle_props)
+std::uint8_t read_tyres(n::Vehicle v) {
+  std::uint8_t m = 0;
+  for (const std::uint32_t t : kTyres)
+    if (n::invoke<bool>(0x1DF623F9, v, t)) m |= static_cast<std::uint8_t>(1u << t); // IS_CAR_TYRE_BURST
+  return m;
+}
+std::uint8_t read_windows(n::Vehicle v) {
+  std::uint8_t m = 0;
+  for (std::uint32_t i = 0; i < 4; ++i)
+    if (!n::invoke<bool>(0x1D0B131A, v, i)) m |= static_cast<std::uint8_t>(1u << i); // IS_VEH_WINDOW_INTACT
+  return m;
+}
+void apply_breaks(n::Vehicle v, std::uint8_t tyres, std::uint8_t windows) {
+  for (const std::uint32_t t : kTyres)
+    if ((tyres >> t) & 1u) n::invoke(0x690D344F, v, t); // BURST_CAR_TYRE
+  for (std::uint32_t i = 0; i < 4; ++i)
+    if ((windows >> i) & 1u) n::invoke(0x2CDF628C, v, static_cast<std::int32_t>(i)); // SMASH_CAR_WINDOW
+}
+} // namespace
+
+void VehicleSync::detect_hits(std::uint32_t id, Remote& r, n::Ped me) {
+  if (!me || !n::HasCarBeenDamagedByChar(r.handle, me)) return;
+  n::ClearCarLastDamageEntity(r.handle);
+  const std::uint8_t tyres = read_tyres(r.handle) & ~r.tyres, windows = read_windows(r.handle) & ~r.windows;
+  // Health: gunfire only. Our own car bumping theirs damages the real one on the owner's machine already.
+  std::uint32_t lost = 0;
+  const std::uint32_t health = n::GetCarHealth(r.handle);
+  const n::Vehicle mine = n::IsCharInAnyCar(me) ? n::StoreCarCharIsInNoSave(me) : 0;
+  const bool ramming = mine && [&] {
+    const n::Vector3 a = n::GetCarCoordinates(mine), b = n::GetCarCoordinates(r.handle);
+    return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z) < 7.0f;
+  }();
+  if (!ramming && r.health_seen > health) lost = r.health_seen - health;
+  if (!tyres && !windows && !lost) return;
+  r.tyres |= tyres, r.windows |= windows;
+  std::vector<std::uint8_t> p(10);
+  p[0] = kHitMsg;
+  std::memcpy(&p[2], &id, 4);
+  p[6] = tyres, p[7] = windows;
+  const auto l = static_cast<std::uint16_t>(std::min<std::uint32_t>(lost, 0xFFFF));
+  std::memcpy(&p[8], &l, 2);
+  hits_.push_back(std::move(p));
+}
+
+void VehicleSync::on_hit(const net::GameMessage& m) {
+  if (m.data.size() < 10) return;
+  std::uint32_t id = 0;
+  std::uint16_t lost = 0;
+  std::memcpy(&id, &m.data[2], 4);
+  std::memcpy(&lost, &m.data[8], 2);
+  const std::uint8_t tyres = m.data[6], windows = m.data[7];
+  if (auto it = remotes_.find(id); it != remotes_.end()) { // someone else's car: our stand-in shows it too
+    Remote& r = it->second;
+    r.tyres |= tyres, r.windows |= windows;
+    if (r.handle && n::DoesVehicleExist(r.handle)) apply_breaks(r.handle, tyres, windows);
+    return;
+  }
+  for (const auto& [v, local] : local_ids_) { // ours: the real car takes it
+    if (local != id || !n::DoesVehicleExist(v)) continue;
+    apply_breaks(v, tyres, windows);
+    if (lost) {
+      const std::uint32_t h = n::GetCarHealth(v);
+      n::SetCarHealth(v, h > lost ? h - lost : 1);
+    }
+    log::info("Vehicle 0x{:08X}: hit by player #{} (tyres 0x{:X}, windows 0x{:X}, -{} health)", id, m.from, tyres,
+              windows, lost);
+    return;
   }
 }
 

@@ -102,6 +102,16 @@ n::Handle EntitySync::handle_for_id(std::uint32_t id) const {
   return it != ents_.end() && exists(it->second.type, it->second.handle) ? it->second.handle : 0;
 }
 
+std::optional<std::uint32_t> EntitySync::follower_vehicle_near(std::uint32_t model, const n::Vector3& at,
+                                                               float radius) const {
+  for (const auto& [id, e] : ents_) {
+    if (e.type != EntityType::Vehicle || e.live || e.model != model || !exists(e.type, e.handle)) continue;
+    const n::Vector3 p = n::GetCarCoordinates(e.handle);
+    if (std::hypot(p.x - at.x, p.y - at.y, p.z - at.z) <= radius) return id;
+  }
+  return std::nullopt;
+}
+
 Puppet* EntitySync::driver_for_id(std::uint32_t id) {
   const auto it = ents_.find(id);
   return it != ents_.end() && !it->second.live ? it->second.driver.get() : nullptr;

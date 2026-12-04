@@ -7,10 +7,10 @@
 // of 0x437F0000) and then the main thread faulted at 0x6A1ADB. 0.8 swapped a visible player and didn't crash; so does
 // this. A swap still waits until the player hasn't jumped for a moment, and busy() keeps our teleports away from it.
 //
-// install() also guards two engine paths that read a just-changed or freed ped (cheap, and logged when they fire):
-// the ped add-to-draw-list (0xC64520) skips a ped whose render data (CPed+0x310) isn't built yet (the 0x370-byte copy
-// from null at 0xDF969A), and the render thread's object callback (0x8DDE30) skips an object whose vtable isn't in
-// the game's image.
+// install() also guards engine draw paths that read a just-changed or freed entity (cheap, and logged when they fire):
+// the draw list's copy (0x8DC9E0) copies zeros instead of reading a null source (0xDF969A / 0xDF9BC0, issue #1's
+// cutscene crash), the cutscene object add-to-draw-list (0xC64520) skips one whose render data isn't built yet, and
+// the render thread's object callback (0x8DDE30) skips an object whose vtable isn't in the game's image.
 
 #include <cstdint>
 

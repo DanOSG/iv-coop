@@ -20,6 +20,9 @@ constexpr std::uint32_t kProtagonistModel = 0x6F0783F5; // joaat("player")
 // to be driven with tasks (no input, ignored by police and peds), with a private ped group for the engine's
 // vehicle-entry queries, or 0 on failure / all slots in use.
 natives::Ped acquire(const natives::Vector3& at, float heading, std::uint32_t model = kProtagonistModel);
+// A reused slot comes back still parked (hidden, frozen, no collision, underground): once it has settled, this puts it
+// back in the world at `at`. Issue #3: without it a rejoined partner's character stayed invisible and untouchable.
+void wake(natives::Ped ped, const natives::Vector3& at, float heading);
 // Parks a ped returned by acquire. Anything else is ignored.
 void release(natives::Ped ped);
 bool owns(natives::Ped ped);

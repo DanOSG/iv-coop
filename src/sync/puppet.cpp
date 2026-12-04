@@ -204,6 +204,7 @@ void Puppet::drive(const PlayerState& t, std::uint32_t now_ms) {
     phase_ = "settling slot";
     return;
   }
+  if (settle_until_ms_) player_slots::wake(ped_, {t.x, t.y, t.z}, t.heading); // a reused slot is still parked
   settle_until_ms_ = 0;
   if (mirroring_ragdoll_ || (!ragdoll_locked_ && n::invoke<bool>(kIsPedRagdoll, ped_))) {
     phase_ = "ragdoll";

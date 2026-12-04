@@ -752,6 +752,14 @@ void configure(const Settings& s) {
   g_vehicles.interp_delay_ms = s.interp_delay_ms;
   g_vehicles.physics_follow = s.physics_follow;
   g_vehicles.force_type = s.vehicle_force_type;
+  // A partner driving a mission car we have a copy of: drive that copy (its entity stream paused meanwhile).
+  g_vehicles.adopt = [](std::uint32_t model, const n::Vector3& at) -> std::optional<sync::VehicleSync::Adopted> {
+    const auto id = g_entities.follower_vehicle_near(model, at, 4.0f);
+    if (!id) return std::nullopt;
+    g_entities.set_attached(*id, true);
+    return sync::VehicleSync::Adopted{static_cast<n::Vehicle>(g_entities.handle_for_id(*id)), *id};
+  };
+  g_vehicles.release = [](std::uint32_t id) { g_entities.set_attached(id, false); };
 }
 
 void tick() {
@@ -987,6 +995,7 @@ void tick() {
   for (const auto& u : net.drain_vehicles())
     if (in_session(u.id)) g_vehicles.push_remote(u);
   g_vehicles.update_remote(now, me); // stand-in cars first, so puppets can be seated in them
+  for (auto& hit : g_vehicles.take_hits()) session().send_game(std::move(hit), true);
 
   // Everyone's position, for entity sim-ownership decisions (host).
   std::vector<sync::PlayerPos> positions;
@@ -1147,6 +1156,10 @@ void tick() {
       }
       if (race_sync::is_msg(m.data)) {
         race_sync::on_message(m);
+        continue;
+      }
+      if (sync::VehicleSync::is_hit_msg(m.data)) {
+        g_vehicles.on_hit(m);
         continue;
       }
       if (activity_seats::is_msg(m.data)) {
