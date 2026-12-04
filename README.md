@@ -133,3 +133,56 @@ writes `plugins/iv-coop.ini` with all settings; check `plugins/iv-coop.log`. F8 
 
 Only one game runs per PC, so `build\Debug\iv-coop-bot.exe --name Alice --radius 3 --retry` stands in for another
 player after you host with F10. For local tests set `[Net] BindAddress=127.0.0.1`.
+
+### Testing
+
+Only one copy of the game runs per PC, so a second player is simulated by the test bot (`iv-coop-bot.exe`, built
+with the Debug preset). The scripts below drive the real game unattended. They need:
+
+- the Debug build deployed (`cmake --build --preset debug`) and the game folder at the Steam default
+  (`C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto IV\GTAIV`; the scripts' `GAME` constant
+  otherwise);
+- the game started once through Steam with the mod installed, since the scripts reuse the launch command line from
+  `plugins/iv-coop.log`;
+- nobody touching the game window while they run. It's sent behind other windows and kept running unfocused;
+  clicking into it or closing it spoils the run.
+
+**Self-test** (about 4–5 minutes for all three games):
+
+```
+python tools/self_test.py           # GTA IV, The Lost and Damned and The Ballad of Gay Tony
+python tools/self_test.py 2         # one episode: 0 GTA IV, 1 TLAD, 2 TBoGT
+```
+
+For each episode it switches the game to that episode (skipping intros), then:
+
+- hosts a bot, which joins and sits at an activity;
+- joins a bot host in the same episode, then the client model swap, player mirror, race checkpoint and activity
+  seat checks run;
+- joins a bot host in another episode, and is turned away;
+- opens the phone's Multiplayer menu.
+
+Results print as they come and end up in `plugins/iv-coop/selftest_result.txt` (the driver's log is
+`selftest_driver.log` next to it). A release needs every check to PASS (39 for all three games). A crash shows up as
+`EXCEPTION 0x...` in `plugins/iv-coop.log`, with a stack of static VAs to look up in `GTAIV.exe`.
+
+**Mission runner** (long: up to 15 minutes per mission):
+
+```
+python tools/mission_saves.py list         # the mission saves on the playlist (docs/coverage.md)
+python tools/mission_saves.py install 1    # installs a batch of up to 10 into free save slots
+python tools/mission_runner.py [script ...]
+```
+
+It loads each installed mission save, hosts a session the bot joins, and plays the mission with auto-play while
+recording everything sent. Results are in `plugins/iv-coop/runner_result.txt`, reports in `audit/<script>.md`, and
+recordings in `runner-<script>.ivcrec`. The saves come from GTASnP user uploads.
+
+**Crash triage:** `python -I tools/minidump.py <file.dmp>` reads a crash dump without a debugger;
+`python -I tools/find_pattern.py <exe> "<bytes>"` finds engine code by byte pattern.
+
+What the self-test can't cover (it has one game and a bot) needs two real PCs: playing a mission together, the Steam
+relay, shooting at each other's cars, activities with real players. Say which of these a change touches when you
+submit it.
+
+AI agents working on this repo: see [AGENTS.md](AGENTS.md).
