@@ -71,10 +71,13 @@ same episode as the host. If you are in a different one, the mod tells you which
 
 ### Activities
 
-Bowling, darts, pool, air hockey, golf and races (The Ballad of Gay Tony), arm wrestling and hi-lo cards (The Lost
-and Damned) are played with everyone as their own character, with their own score and turns: stand near the host
-when they start the activity. Bowling, darts, golf, cards and races take up to four players; pool, air hockey and arm
-wrestling are one against one, and whoever is waiting plays the winner. In a race each player drives their own car.
+Bowling, darts, pool, air hockey and golf; in The Lost and Damned arm wrestling, hi-lo cards and the bike races; in
+The Ballad of Gay Tony the fight club and the skydive/boat/car races: all are played with everyone as their own
+character, with their own score, turns or place. Stand near the host when they start the activity. Bowling, darts,
+golf, cards and races take up to four players; pool, air hockey and arm wrestling are one against one, and whoever
+is waiting plays the winner; in the fight club everyone takes a turn in the ring. In a race each player has their own
+vehicle. Gang wars (The Lost and Damned) and drug wars (The Ballad of Gay Tony) are fought together, and everyone's
+part counts.
 
 ### What to expect
 
