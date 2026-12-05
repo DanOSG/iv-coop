@@ -306,6 +306,22 @@ docs/
     passenger follows the driver's station (sync/radio_sync, game/radio; docs/research-radio.md sections 8-10);
     joiner wallets per host campaign (sync/wallet; first visit $1000); lethal hits on missions held at the downed
     level by hooking the player's health setters (sync/downed).
+  - Done since (2026-12-05, built, untested with two players): **area clears** (`story/area_clear`, message 87) and
+    **script physics/health calls**. `CLEAR_AREA`, `_OF_CARS`, `_OF_COPS`, `_OF_OBJECTS` on the host are sent as
+    (kind, centre, radius); each partner removes only what it owns in that area: its non-networked, non-mission
+    peds and cars (found with the random-in-area natives, 16 tries per frame, until 3 frames find nothing), never a
+    player, puppet, networked copy or a car with a player aboard. Cops are matched by police ped/car model (joaat
+    of the model names; best effort). Objects have no safe enumeration, so the real native runs on the partner only
+    when no networked object lies within radius + 5 m, else it is skipped and logged. Not kept for late joiners.
+    `FREEZE_CAR_POSITION`, `SET_CAR_HEALTH`, `SET_ENGINE_HEALTH`, `APPLY_FORCE_TO_CAR` are new ops (22-25) in
+    `vehicle_props` (message 55 kind 2; the force op appends 6 floats after `f`, which older receivers never read);
+    `FREEZE_OBJECT_POSITION`, `SET_OBJECT_LIGHTS`, `APPLY_FORCE_TO_OBJECT`, `FREEZE_CHAR_POSITION`,
+    `APPLY_FORCE_TO_PED` are a new sub 3 of `ped_looks` (message 54; older receivers drop an unknown sub). Health
+    and object lights show on any copy; freeze and force go only to a copy a partner *simulates* (a follower is
+    posed from the stream and frozen by entity sync, so they would fight it). Every story entity is pinned to the
+    host today, so on partners freeze/force have nothing to act on yet: they are carried and replayed when a copy
+    is live (migration), and the host's own copy already ran the call. Forces are never merged or kept (one per
+    50 ms per entity); freeze/health/lights are kept and resent to late joiners.
   - Left: task forwarding for mission entities, objects, blips on non-networked entities, the free-cutscene
     option, fire not visible on player-ped partners (START_CHAR_FIRE on an extra player
     ped: the ragdoll mirrors but no flames show; cosmetic), molotov/fire damage between players, matching the host's outfit in cutscenes.

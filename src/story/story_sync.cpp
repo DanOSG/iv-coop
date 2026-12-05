@@ -19,6 +19,7 @@
 #include "story/sounds.h"
 #include "story/environment.h"
 #include "story/hud.h"
+#include "story/area_clear.h"
 #include "story/pickups.h"
 #include "story/npc_anims.h"
 #include "story/world_state.h"
@@ -254,6 +255,7 @@ void register_hooks() {
   hud::register_hooks();
   fx::register_hooks();
   pickups::register_hooks();
+  area_clear::register_hooks();
   npc_anims::register_hooks();
   // Text: (key, [key2 | number], time, flag) per native.
   on(0x73B01573, "PRINT_NOW", [](const Call& c) { text(c, TextKind::PrintNow, 0, -1, -1, 1, 2); });

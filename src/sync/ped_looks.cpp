@@ -15,6 +15,7 @@
 #include "game/native_hooks.h"
 #include "game/natives.h"
 #include "net/bytes.h"
+#include "story/story_sync.h"
 
 namespace ivc::ped_looks {
 namespace {
@@ -32,7 +33,11 @@ constexpr std::uint32_t kHashPropTexture = 0x57390041; // SET_CHAR_PROP_INDEX_TE
 constexpr std::uint32_t kHashClearAllProps = 0x232A52FA;
 constexpr std::uint32_t kHashRequestAnims = 0x65F874DE;
 
-enum class Sub : std::uint8_t { Looks = 0, State = 1, Anim = 2 };
+enum class Sub : std::uint8_t { Looks = 0, State = 1, Anim = 2, Phys = 3 };
+// Sub::Phys (older receivers skip an unknown sub): script physics calls on a networked object or ped.
+enum class Phys : std::uint8_t { Freeze = 0, Force = 1, Lights = 2 };
+constexpr std::uint8_t kPhysKinds = 3;
+constexpr DWORD kForceMinMs = 50;
 enum class Field : std::uint8_t { ObjVisible = 0, ObjCollision = 1, ObjDynamic = 2, PedVisible = 3 };
 constexpr int kFields = 4;
 
@@ -55,6 +60,14 @@ struct Record {
   std::optional<Looks> looks;
   std::int8_t state[kFields] = {-1, -1, -1, -1}; // -1: never set
   std::optional<Anim> anim;
+  std::int8_t freeze = -1, lights = -1; // FREEZE_OBJECT/CHAR_POSITION, SET_OBJECT_LIGHTS: last value, -1 never set
+};
+
+// One APPLY_FORCE_TO_OBJECT/PED: (type, force xyz, offset xyz, four flags).
+struct Force {
+  std::int32_t type = 0;
+  float v[6]{};
+  std::uint8_t flags = 0;
 };
 
 // ---------------------------------------------------------------- host
@@ -69,12 +82,16 @@ std::map<n::Handle, std::vector<PropTex>> g_tex; // SET_CHAR_PROP_INDEX_TEXTURE 
 struct Op {
   n::Handle handle = 0;
   bool is_anim = false;
+  bool is_phys = false;
+  Phys phys = Phys::Freeze;
+  Force force;
   Field field = Field::ObjVisible;
   std::uint8_t value = 0;
   Anim anim;
   int age = 0;
 };
 std::deque<Op> g_ops; // script calls waiting for the entity to be networked
+std::map<std::uint32_t, DWORD> g_force_at; // host: last force sent per entity
 
 // ---------------------------------------------------------------- wire
 
@@ -116,6 +133,15 @@ std::vector<std::uint8_t> encode_anim(std::uint32_t id, const Anim& a) {
   return std::move(w.data());
 }
 
+std::vector<std::uint8_t> encode_phys(std::uint32_t id, Phys k, std::uint8_t value, const Force& f) {
+  net::Writer w;
+  w.put(kMsg).put(static_cast<std::uint8_t>(Sub::Phys)).put(id).put(static_cast<std::uint8_t>(k)).put(value);
+  w.put(f.type);
+  for (const float x : f.v) w.put(x);
+  w.put(f.flags);
+  return std::move(w.data());
+}
+
 // ---------------------------------------------------------------- host capture
 
 Looks read_looks(n::Handle ped) {
@@ -137,6 +163,20 @@ void state_op(const Call& c, Field f) {
   if (!g_hosting) return;
   Op op;
   op.handle = c.arg<n::Handle>(0), op.field = f, op.value = c.arg<std::uint32_t>(1) != 0;
+  if (op.handle) g_ops.push_back(std::move(op));
+}
+
+void phys_op(const Call& c, Phys k) {
+  if (!g_hosting || !story::is_story_script(c.script)) return;
+  Op op;
+  op.handle = c.arg<n::Handle>(0), op.is_phys = true, op.phys = k;
+  if (k == Phys::Force) {
+    op.force.type = c.arg<std::int32_t>(1);
+    for (int i = 0; i < 6; ++i) op.force.v[i] = c.arg<float>(2 + i);
+    for (int i = 0; i < 4; ++i) op.force.flags |= (c.arg<std::uint32_t>(8 + i) != 0 ? 1 : 0) << i;
+  } else {
+    op.value = c.arg<std::uint32_t>(1) != 0;
+  }
   if (op.handle) g_ops.push_back(std::move(op));
 }
 
@@ -169,6 +209,8 @@ struct Client {
   n::Handle applied = 0;
   bool looks_dirty = false, anim_dirty = false;
   std::uint8_t state_dirty = 0; // bit per Field
+  bool freeze_dirty = false, lights_dirty = false, was_live = false;
+  std::vector<Force> forces;    // waiting for a copy we simulate
   DWORD anim_since = 0;
   DWORD born = GetTickCount();
 };
@@ -192,6 +234,12 @@ bool is_live(sync::EntitySync& ents, std::uint32_t id) {
   for (const auto& s : ents.status())
     if (s.id == id) return s.live;
   return false;
+}
+
+std::optional<sync::EntityStatus> status_of(sync::EntitySync& ents, std::uint32_t id) {
+  for (const auto& s : ents.status())
+    if (s.id == id) return s;
+  return std::nullopt;
 }
 
 void apply_state(sync::EntitySync& ents, std::uint32_t id, n::Handle h, Field f, bool v) {
@@ -233,6 +281,11 @@ void register_hooks() {
   on(0x24A40229, "SET_OBJECT_COLLISION", [](const Call& c) { state_op(c, Field::ObjCollision); });
   on(0x2C591CCD, "SET_OBJECT_DYNAMIC", [](const Call& c) { state_op(c, Field::ObjDynamic); });
   on(0x04CF0105, "SET_CHAR_VISIBLE", [](const Call& c) { state_op(c, Field::PedVisible); });
+  on(0x7CA8382B, "FREEZE_OBJECT_POSITION", [](const Call& c) { phys_op(c, Phys::Freeze); });
+  on(0x20266A86, "FREEZE_CHAR_POSITION", [](const Call& c) { phys_op(c, Phys::Freeze); });
+  on(0x45D71590, "SET_OBJECT_LIGHTS", [](const Call& c) { phys_op(c, Phys::Lights); });
+  on(0x438F6ECB, "APPLY_FORCE_TO_OBJECT", [](const Call& c) { phys_op(c, Phys::Force); });
+  on(0x7305301D, "APPLY_FORCE_TO_PED", [](const Call& c) { phys_op(c, Phys::Force); });
   on(0x5D3241E4, "PLAY_OBJECT_ANIM", [](const Call& c) {
     if (!g_hosting) return;
     Op op;
@@ -246,7 +299,7 @@ void register_hooks() {
 void host_tick(bool hosting, net::Session& net, sync::EntitySync& ents) {
   g_hosting = hosting;
   if (!hosting) {
-    g_ops.clear(), g_host.clear(), g_tex.clear();
+    g_ops.clear(), g_host.clear(), g_tex.clear(), g_force_at.clear();
     return;
   }
   for (std::size_t left = g_ops.size(); left > 0; --left) {
@@ -258,6 +311,20 @@ void host_tick(bool hosting, net::Session& net, sync::EntitySync& ents) {
       continue;
     }
     Record& r = g_host[*id];
+    if (op.is_phys) {
+      if (op.phys == Phys::Force) { // an impulse: sent as it comes (at most every kForceMinMs), never kept
+        DWORD& last = g_force_at[*id];
+        const DWORD t = GetTickCount();
+        if (t - last < kForceMinMs) continue;
+        last = t;
+      } else {
+        std::int8_t& last = op.phys == Phys::Freeze ? r.freeze : r.lights;
+        if (last == static_cast<std::int8_t>(op.value)) continue;
+        last = static_cast<std::int8_t>(op.value);
+      }
+      net.send_game(encode_phys(*id, op.phys, op.value, op.force), true);
+      continue;
+    }
     if (op.is_anim) {
       r.anim = op.anim;
       net.send_game(encode_anim(*id, op.anim), true);
@@ -281,6 +348,8 @@ void host_on_player_joined(net::Session& net) {
     for (int f = 0; f < kFields; ++f)
       if (r.state[f] >= 0) net.send_game(encode_state(id, static_cast<Field>(f), r.state[f]), true);
     if (r.anim) net.send_game(encode_anim(id, *r.anim), true);
+    if (r.freeze >= 0) net.send_game(encode_phys(id, Phys::Freeze, static_cast<std::uint8_t>(r.freeze), {}), true);
+    if (r.lights >= 0) net.send_game(encode_phys(id, Phys::Lights, static_cast<std::uint8_t>(r.lights), {}), true);
   }
 }
 
@@ -322,6 +391,22 @@ void on_message(const net::GameMessage& m) {
       c.rec.anim = std::move(a), c.anim_dirty = true, c.anim_since = 0;
       break;
     }
+    case Sub::Phys: {
+      std::uint8_t k, v;
+      Force f;
+      if (!r.get(k) || !r.get(v) || !r.get(f.type)) return;
+      for (float& x : f.v)
+        if (!r.get(x)) return;
+      if (!r.get(f.flags) || k >= kPhysKinds) return;
+      switch (static_cast<Phys>(k)) {
+        case Phys::Freeze: c.rec.freeze = v != 0, c.freeze_dirty = true; break;
+        case Phys::Lights: c.rec.lights = v != 0, c.lights_dirty = true; break;
+        case Phys::Force:
+          if (c.forces.size() < 16) c.forces.push_back(f);
+          break;
+      }
+      break;
+    }
   }
 }
 
@@ -337,6 +422,7 @@ void client_tick(sync::EntitySync& ents) {
       for (int f = 0; f < kFields; ++f)
         if (c.rec.state[f] >= 0) c.state_dirty |= 1u << f;
       c.anim_dirty = c.rec.anim.has_value(), c.anim_since = 0;
+      c.lights_dirty = c.rec.lights >= 0, c.freeze_dirty = c.rec.freeze >= 0, c.was_live = false;
     }
     if (c.looks_dirty) {
       c.looks_dirty = false;
@@ -344,6 +430,30 @@ void client_tick(sync::EntitySync& ents) {
         apply_looks(h, *c.rec.looks);
         log::info("Entity {}: applied ped looks", id);
       }
+    }
+    // Script physics calls. Followers are posed from the stream, so freezing or pushing one would fight it: those
+    // go to a copy we simulate (none today, story entities are pinned to the host; a migrated one takes them).
+    {
+      const auto st = status_of(ents, id);
+      const bool live = st && st->live;
+      const bool obj = st && st->type == sync::EntityType::Object, ped = st && st->type == sync::EntityType::Ped;
+      if (c.lights_dirty && obj && c.rec.lights >= 0 && n::DoesObjectExist(h))
+        n::invoke(0x45D71590, h, static_cast<std::uint32_t>(c.rec.lights));  // SET_OBJECT_LIGHTS
+      c.lights_dirty = false;
+      if (live && (c.freeze_dirty || !c.was_live) && c.rec.freeze >= 0) {
+        if (obj && n::DoesObjectExist(h)) n::FreezeObjectPosition(h, c.rec.freeze != 0);
+        else if (ped && n::DoesCharExist(h)) n::FreezeCharPosition(h, c.rec.freeze != 0);
+      }
+      c.freeze_dirty = false;
+      if (live)
+        for (const Force& f : c.forces) {
+          if (!((obj && n::DoesObjectExist(h)) || (ped && n::DoesCharExist(h)))) break;
+          n::invoke(obj ? 0x438F6ECB : 0x7305301D, h, f.type, f.v[0], f.v[1], f.v[2], f.v[3], f.v[4], f.v[5],
+                    static_cast<std::uint32_t>(f.flags & 1), static_cast<std::uint32_t>((f.flags >> 1) & 1),
+                    static_cast<std::uint32_t>((f.flags >> 2) & 1), static_cast<std::uint32_t>((f.flags >> 3) & 1));
+        }
+      c.forces.clear();
+      c.was_live = live;
     }
     for (int f = 0; f < kFields; ++f)
       if (c.state_dirty & (1u << f)) apply_state(ents, id, h, static_cast<Field>(f), c.rec.state[f] != 0);
@@ -371,7 +481,7 @@ void client_tick(sync::EntitySync& ents) {
 }
 
 void clear() {
-  g_ops.clear(), g_host.clear(), g_tex.clear(), g_client.clear();
+  g_ops.clear(), g_host.clear(), g_tex.clear(), g_client.clear(), g_force_at.clear();
   g_rescan = false;
 }
 

@@ -8,6 +8,8 @@
 //
 // Also replayed on the copy: SET_OBJECT_VISIBLE, SET_OBJECT_COLLISION, SET_OBJECT_DYNAMIC (never unfreezes a
 // follower), SET_CHAR_VISIBLE and PLAY_OBJECT_ANIM that story scripts call on networked entities.
+// Sub 3 (physics): FREEZE_OBJECT_POSITION, FREEZE_CHAR_POSITION, SET_OBJECT_LIGHTS, APPLY_FORCE_TO_OBJECT/PED. Lights
+// show on any copy; freeze and force only reach a copy this machine simulates. Older receivers ignore the sub.
 
 #include <cstdint>
 #include <span>

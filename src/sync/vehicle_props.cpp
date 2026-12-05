@@ -25,7 +25,14 @@ enum Kind : std::uint8_t { kAppearance = 0, kState = 1, kOp = 2 };
 enum Op : std::uint8_t {
   OpenDoor = 1, ShutDoor, ControlDoor, BreakDoor, CloseAllDoors, LockDoors, SmashWindow, BurstTyre, FixTyre, FixCar,
   Siren, ForceLights, LightsOn /* unused; keeps wire values */, Hazard, Indicator, Taxi, Livery, ExtraColours, Colour, Visible, ExtraOff,
+  // Physics and health (added later: an older receiver skips an op it doesn't know).
+  FreezeCar, CarHealth, EngineHealth, ForceCar,
 };
+
+// What only a copy we simulate takes (a follower is posed from the stream, so freezing or pushing it would fight
+// the pose), versus health, which is shown on any copy (smoke, fire).
+bool physical_only(std::uint8_t op) { return op == FreezeCar || op == ForceCar; }
+bool physical(std::uint8_t op) { return physical_only(op) || op == CarHealth || op == EngineHealth; }
 
 struct Appearance {
   std::int16_t c1 = -1, c2 = -1, e1 = -1, e2 = -1, livery = -1;
@@ -43,6 +50,8 @@ struct WireOp {
   std::uint8_t op = 0;
   std::int32_t a = 0, b = 0;
   float f = 0;
+  // ForceCar only, sent after f: APPLY_FORCE_TO_CAR(veh, type=a, force xyz, offset xyz, 4 flags): flags in b.
+  float v[6]{};
 };
 
 // Which earlier ops a new one replaces: same class and key. Class 0: not kept.
@@ -68,6 +77,9 @@ Slot slot_of(const WireOp& o) {
     case Colour: return {13, 0};
     case Visible: return {14, 0};
     case ExtraOff: return {15, o.a};
+    case FreezeCar: return {16, 0};
+    case CarHealth: return {17, 0};
+    case EngineHealth: return {18, 0};
     default: return {0, 0};
   }
 }
@@ -84,6 +96,7 @@ struct Entry {
   n::Handle applied = 0;
   State applied_state;
   bool app_dirty = false;
+  bool was_live = false;
   std::vector<WireOp> todo;
   DWORD missing_since = 0;
 };
@@ -106,6 +119,7 @@ struct Throttle {
 };
 std::map<std::tuple<std::uint32_t, std::uint8_t, std::int32_t>, Throttle> g_throttle; // (id, op, a)
 DWORD g_last_poll = 0;
+std::map<std::uint32_t, DWORD> g_force_at;
 
 void remember(Entry& e, const WireOp& o) {
   if (o.op == FixCar) { // back to factory: damage and door ops no longer apply
@@ -142,6 +156,8 @@ std::vector<std::uint8_t> encode(std::uint32_t id, const WireOp& o) {
   net::Writer w;
   w.put(kMsg).put(std::uint8_t{0}).put(std::uint8_t{kOp}).put(id);
   w.put(o.op).put(o.a).put(o.b).put(o.f);
+  if (o.op == ForceCar)
+    for (const float x : o.v) w.put(x);
   return std::move(w.data());
 }
 
@@ -213,7 +229,9 @@ void apply_appearance(n::Vehicle v, const Appearance& a) {
   }
 }
 
-void apply_op(n::Vehicle v, const WireOp& o) {
+// `live`: our copy is simulated here (not posed from the stream).
+void apply_op(n::Vehicle v, const WireOp& o, bool live) {
+  if (physical_only(o.op) && !live) return;
   const auto a = static_cast<std::uint32_t>(o.a), b = static_cast<std::uint32_t>(o.b);
   __try {
     switch (o.op) {
@@ -237,6 +255,13 @@ void apply_op(n::Vehicle v, const WireOp& o) {
       case Colour: n::invoke(0x06441EAF, v, o.a, o.b); break;
       case Visible: n::invoke(0x02D13D06, v, b); break;
       case ExtraOff: n::invoke(0x05966824, v, o.a, b); break;
+      case FreezeCar: n::invoke(0x295C4C52, v, b); break;     // FREEZE_CAR_POSITION
+      case CarHealth: n::invoke(0x49B6525C, v, b); break;     // SET_CAR_HEALTH
+      case EngineHealth: n::invoke(0x3F413561, v, o.f); break; // SET_ENGINE_HEALTH
+      case ForceCar: // APPLY_FORCE_TO_CAR
+        n::invoke(0x434611A3, v, a, o.v[0], o.v[1], o.v[2], o.v[3], o.v[4], o.v[5], (b >> 0) & 1u, (b >> 1) & 1u,
+                  (b >> 2) & 1u, (b >> 3) & 1u);
+        break;
     }
   } __except (EXCEPTION_EXECUTE_HANDLER) {
   }
@@ -275,6 +300,16 @@ void queue(const Call& c, std::uint8_t op, int a = -1, int b = -1, int fa = -1, 
   if (p.h) g_pending.push_back(p);
 }
 
+void queue_force(const Call& c) {
+  if (!capture(c)) return;
+  Pending p;
+  p.h = c.arg<n::Handle>(0);
+  p.op.op = ForceCar, p.op.a = c.arg<std::int32_t>(1);
+  for (int i = 0; i < 6; ++i) p.op.v[i] = c.arg<float>(2 + i);
+  for (int i = 0; i < 4; ++i) p.op.b |= (c.arg<std::uint32_t>(8 + i) != 0 ? 1 : 0) << i;
+  if (p.h) g_pending.push_back(p);
+}
+
 } // namespace
 
 void register_hooks() {
@@ -300,6 +335,10 @@ void register_hooks() {
   on(0x06441EAF, "CHANGE_CAR_COLOUR", [](const Call& c) { queue(c, Colour, 1, 2); });
   on(0x02D13D06, "SET_CAR_VISIBLE", [](const Call& c) { queue(c, Visible, -1, 1, -1, true); });
   on(0x05966824, "TURN_OFF_VEHICLE_EXTRA", [](const Call& c) { queue(c, ExtraOff, 1, 2, -1, true); });
+  on(0x295C4C52, "FREEZE_CAR_POSITION", [](const Call& c) { queue(c, FreezeCar, -1, 1, -1, true); });
+  on(0x49B6525C, "SET_CAR_HEALTH", [](const Call& c) { queue(c, CarHealth, -1, 1); });
+  on(0x3F413561, "SET_ENGINE_HEALTH", [](const Call& c) { queue(c, EngineHealth, -1, -1, 1); });
+  on(0x434611A3, "APPLY_FORCE_TO_CAR", queue_force);
 }
 
 void tick(bool in_session, bool hosting, sync::EntitySync& ents, net::Session& net) {
@@ -317,6 +356,13 @@ void tick(bool in_session, bool hosting, sync::EntitySync& ents, net::Session& n
     if (!hosting) continue;
     const auto id = ents.id_for_handle(p.h);
     if (!id) continue;
+    if (p.op.op == ForceCar) { // an impulse, not a state: never merged, but at most one per 50 ms per car
+      DWORD& last = g_force_at[*id];
+      if (now - last < 50) continue;
+      last = now;
+      net.send_game(encode(*id, p.op), true);
+      continue;
+    }
     Throttle& t = g_throttle[{*id, p.op.op, p.op.a}];
     if (t.sent_at && t.sent.b == p.op.b && t.sent.f == p.op.f) {
       t.waiting.reset();
@@ -374,12 +420,24 @@ void tick(bool in_session, bool hosting, sync::EntitySync& ents, net::Session& n
 
     // Follower copy: deliver what arrived, or everything if the copy is new or was recreated.
     if (s.live) {
+      // A copy we simulate takes the script's physics and health ops (the host's own already ran them).
+      if (!hosting) {
+        if (!e.was_live || e.applied != h) {
+          for (const auto& o : e.ops)
+            if (physical(o.op)) apply_op(h, o, true);
+        } else {
+          for (const auto& o : e.todo)
+            if (physical(o.op)) apply_op(h, o, true);
+        }
+      }
+      e.was_live = true;
       e.applied = h, e.applied_state = e.state, e.app_dirty = false, e.todo.clear();
-    } else if (e.applied != h) {
+    } else if (e.applied != h || e.was_live) {
+      e.was_live = false;
       e.applied = h;
       if (!hosting) { // the host's own copy already went through its scripts
         if (e.app) apply_appearance(h, *e.app);
-        for (const auto& o : e.ops) apply_op(h, o);
+        for (const auto& o : e.ops) apply_op(h, o, false);
         apply_state(h, State{}, e.state);
       } else {
         apply_state(h, State{}, e.state);
@@ -388,7 +446,7 @@ void tick(bool in_session, bool hosting, sync::EntitySync& ents, net::Session& n
     } else {
       if (e.app_dirty && e.app && !hosting) apply_appearance(h, *e.app);
       e.app_dirty = false;
-      for (const auto& o : e.todo) apply_op(h, o);
+      for (const auto& o : e.todo) apply_op(h, o, false);
       e.todo.clear();
       if (e.state != e.applied_state) apply_state(h, e.applied_state, e.state);
       e.applied_state = e.state;
@@ -427,6 +485,9 @@ void on_message(const net::GameMessage& m) {
   } else if (kind == kOp) {
     WireOp o;
     if (!from_host || !r.get(o.op) || !r.get(o.a) || !r.get(o.b) || !r.get(o.f)) return;
+    if (o.op == ForceCar)
+      for (float& x : o.v)
+        if (!r.get(x)) return;
     Entry& e = g_entries[id];
     remember(e, o);
     e.todo.push_back(o);
@@ -445,6 +506,7 @@ void host_on_player_joined(net::Session& net) {
 void clear() {
   g_entries.clear();
   g_throttle.clear();
+  g_force_at.clear();
   g_pending.clear();
   g_hosting = false;
 }
