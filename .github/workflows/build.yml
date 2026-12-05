@@ -1,0 +1,23 @@
+# Builds the mod, the test bot and the installer on every push and pull request, so a change that doesn't compile is
+# caught before review. The self-test needs the game, so it can't run here: run `python tools/self_test.py` locally.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (Win32, no deploy)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A Win32 -DIVCOOP_DEPLOY=OFF
+      - name: Build the mod (Debug)
+        run: cmake --build build --config Debug --target iv-coop
+      - name: Build everything (Release)
+        run: cmake --build build --config Release
