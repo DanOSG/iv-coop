@@ -39,6 +39,7 @@
 #include "sync/activities/activities.h"
 #include "sync/activities/darts.h"
 #include "sync/activities/races.h"
+#include "sync/activities/roadrash.h"
 #include "sync/activity_seats.h"
 #include "sync/player_mirror.h"
 #include "sync/race_sync.h"
@@ -859,8 +860,10 @@ void tick() {
       for (const auto& p : bf.players) af.players.push_back({p.id, p.name, p.ped});
       activities::tick(af);
       if (af.hosting) activities::darts::host_send(session()), activities::races::host_send(session());
+      if (af.hosting) activities::roadrash::host_send(session());
       activities::darts::client_tick();
       activities::races::client_tick(bf.my_id);
+      activities::roadrash::client_tick(bf.my_id);
     }
     {
       // Invaders and the invaded fight whatever the Team fire setting says (melee's switch is session-wide).
@@ -1131,7 +1134,7 @@ void tick() {
                          drunk_sync::is_msg(m.data) || bowling_sync::is_msg(m.data) ||
                          player_mirror::is_msg(m.data) || race_sync::is_msg(m.data) ||
                          activity_seats::is_msg(m.data) || activities::darts::is_msg(m.data) ||
-                         activities::races::is_msg(m.data)))
+                         activities::races::is_msg(m.data) || activities::roadrash::is_msg(m.data)))
         continue;
       if (melee_sync::is_msg(m.data)) {
         const auto it = g_remotes.find(m.from);
@@ -1172,6 +1175,10 @@ void tick() {
       }
       if (activities::races::is_msg(m.data)) {
         activities::races::on_message(m);
+        continue;
+      }
+      if (activities::roadrash::is_msg(m.data)) {
+        activities::roadrash::on_message(m);
         continue;
       }
       if (bowling_sync::is_msg(m.data)) {
