@@ -11,6 +11,9 @@
 //   golf          TBoGT, up to 4: each player takes the player path with their own scorebook
 //   tlad_games    TLAD arm wrestling (1v1 via the script's own second-pad mode) and hi-lo cards (4 seats)
 //   air_hockey    TLAD / TBoGT 1v1: a partner takes the far seat, paddle 1 driven from their input
+//   fight_club    TBoGT: the humans take turns being "the player" against the AI fighters (message 86 for partners)
+//   drug_wars     TBoGT: partners count as the player for the wars' checks; per-human kill tally
+//   triathlon     TBoGT racesp type 7 (parachute, boat, car): partners race beside the script's four (message 85)
 // Bowling is sync/bowling_sync (up to 4, each their own bowler). docs/activities/ has the research per script.
 
 #include <cstdint>

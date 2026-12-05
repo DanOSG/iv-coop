@@ -39,6 +39,7 @@
 #include "sync/activities/activities.h"
 #include "sync/activities/darts.h"
 #include "sync/activities/races.h"
+#include "sync/activities/tbogt.h"
 #include "sync/activity_seats.h"
 #include "sync/player_mirror.h"
 #include "sync/race_sync.h"
@@ -861,6 +862,8 @@ void tick() {
       if (af.hosting) activities::darts::host_send(session()), activities::races::host_send(session());
       activities::darts::client_tick();
       activities::races::client_tick(bf.my_id);
+      if (af.hosting) activities::tbogt::host_send(session());
+      activities::tbogt::client_tick(bf.my_id);
     }
     {
       // Invaders and the invaded fight whatever the Team fire setting says (melee's switch is session-wide).
@@ -1172,6 +1175,10 @@ void tick() {
       }
       if (activities::races::is_msg(m.data)) {
         activities::races::on_message(m);
+        continue;
+      }
+      if (activities::tbogt::is_msg(m.data)) {
+        activities::tbogt::on_message(m);
         continue;
       }
       if (bowling_sync::is_msg(m.data)) {
