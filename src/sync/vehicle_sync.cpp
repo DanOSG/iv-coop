@@ -263,6 +263,7 @@ void VehicleSync::on_hit(const net::GameMessage& m) {
   std::uint16_t lost = 0;
   std::memcpy(&id, &m.data[2], 4);
   std::memcpy(&lost, &m.data[8], 2);
+  lost = std::min<std::uint16_t>(lost, 1000); // a car's full health, whatever a packet says
   const std::uint8_t tyres = m.data[6], windows = m.data[7];
   if (auto it = remotes_.find(id); it != remotes_.end()) { // someone else's car: our stand-in shows it too
     Remote& r = it->second;

@@ -170,7 +170,9 @@ void tick(bool in_session, bool hosting, sync::EntitySync& ents, const std::vect
       const Area& l = g_last_sent[a.kind];
       const bool same = std::abs(l.x - a.x) < 1.0f && std::abs(l.y - a.y) < 1.0f && std::abs(l.z - a.z) < 2.0f &&
                         std::abs(l.r - a.r) < 0.5f;
-      if (same && g_last_sent_at[a.kind] && now - g_last_sent_at[a.kind] < 1000) continue;
+      // ...and any clears at most 4 times a second per kind (a script alternating areas, or chasing a moving one).
+      const DWORD since = now - g_last_sent_at[a.kind];
+      if (g_last_sent_at[a.kind] && (since < 250 || (same && since < 1000))) continue;
       g_last_sent[a.kind] = a, g_last_sent_at[a.kind] = now;
       net.send_game(encode(a), true);
     }

@@ -774,13 +774,22 @@ void configure(const Settings& s) {
   g_vehicles.physics_follow = s.physics_follow;
   g_vehicles.force_type = s.vehicle_force_type;
   // A partner driving a mission car we have a copy of: drive that copy (its entity stream paused meanwhile).
+  // Counted: when the car changes owner, the new owner's vehicle id adopts the copy before the old one times out, and
+  // entity posing resumes only when the last one lets go. A copy attached by something else (attach_sync) is left alone.
+  static std::map<std::uint32_t, int> adopters;
   g_vehicles.adopt = [](std::uint32_t model, const n::Vector3& at) -> std::optional<sync::VehicleSync::Adopted> {
     const auto id = g_entities.follower_vehicle_near(model, at, 4.0f);
-    if (!id) return std::nullopt;
+    if (!id || (g_entities.is_attached(*id) && !adopters.contains(*id))) return std::nullopt;
+    ++adopters[*id];
     g_entities.set_attached(*id, true);
     return sync::VehicleSync::Adopted{static_cast<n::Vehicle>(g_entities.handle_for_id(*id)), *id};
   };
-  g_vehicles.release = [](std::uint32_t id) { g_entities.set_attached(id, false); };
+  g_vehicles.release = [](std::uint32_t id) {
+    const auto it = adopters.find(id);
+    if (it == adopters.end() || --it->second > 0) return;
+    adopters.erase(it);
+    g_entities.set_attached(id, false);
+  };
 }
 
 void tick() {
@@ -1184,8 +1193,8 @@ void tick() {
         race_sync::on_message(m);
         continue;
       }
-      if (sync::VehicleSync::is_hit_msg(m.data)) {
-        g_vehicles.on_hit(m);
+      if (sync::VehicleSync::is_hit_msg(m.data)) { // as for player hits: Team fire decides, invaders always count
+        if (session_settings::damage_allowed() || invasion::hostile(ss.my_role, role_of(m.from))) g_vehicles.on_hit(m);
         continue;
       }
       if (activity_seats::is_msg(m.data)) {

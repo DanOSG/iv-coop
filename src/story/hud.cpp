@@ -258,6 +258,24 @@ void host_tick(bool hosting, net::Session& net) {
   net.send_game(encode(g_latest), false);
 }
 
+// Only natives from our own tables, with their own argument counts, are replayed: a packet can't make us call
+// anything else, or a known native with the wrong arguments.
+bool known(const Command& c) {
+  if (is_sprite(c.hash)) return c.argc == sprite_args(c.hash);
+  for (const Kind& k : kKinds)
+    if (k.hash == c.hash) {
+      if (c.argc != k.args) return false;
+      for (int i = 0; i < kMaxStrings; ++i) // strings only where the table has them
+        if (c.string_arg[i] != k.strings[i]) return false;
+      return true;
+    }
+  return false;
+}
+
+// SET_SPRITES_DRAW_BEFORE_FADE is global state: put it back when the host's HUD goes away, in case the frame that
+// switched it off was never sampled.
+void reset_globals() { natives::invoke(0x615959BA, false); }
+
 void client_apply(std::span<const std::uint8_t> msg) {
   net::Reader r(msg);
   StoryMsg type;
@@ -268,7 +286,7 @@ void client_apply(std::span<const std::uint8_t> msg) {
   for (int i = 0; i < count && r.ok(); ++i) {
     Command c;
     if (!get_command(r, c)) return;
-    list.push_back(c);
+    if (known(c)) list.push_back(c);
   }
   if (!r.ok()) return;
   std::uint16_t ext = 0;
@@ -280,11 +298,13 @@ void client_apply(std::span<const std::uint8_t> msg) {
       Command c;
       if (!r.get(at) || !get_command(r, c)) return;
       for (; next < list.size() && next < at; ++next) merged.push_back(list[next]);
-      merged.push_back(c);
+      if (known(c)) merged.push_back(c);
     }
     for (; next < list.size(); ++next) merged.push_back(list[next]);
     list = std::move(merged);
-  }  g_draw = std::move(list);
+  }
+  if (list.empty() && !g_draw.empty()) reset_globals();
+  g_draw = std::move(list);
   g_draw_at = GetTickCount();
 }
 
@@ -292,6 +312,7 @@ void client_tick() {
   if (g_draw.empty()) return;
   if (GetTickCount() - g_draw_at > kStaleMs) {
     g_draw.clear();
+    reset_globals();
     return;
   }
   for (const Command& c : g_draw) {

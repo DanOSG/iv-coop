@@ -112,6 +112,11 @@ std::optional<std::uint32_t> EntitySync::follower_vehicle_near(std::uint32_t mod
   return std::nullopt;
 }
 
+bool EntitySync::is_attached(std::uint32_t id) const {
+  const auto it = ents_.find(id);
+  return it != ents_.end() && it->second.attached;
+}
+
 Puppet* EntitySync::driver_for_id(std::uint32_t id) {
   const auto it = ents_.find(id);
   return it != ents_.end() && !it->second.live ? it->second.driver.get() : nullptr;

@@ -28,7 +28,7 @@ std::uint32_t g_stats_in = 0, g_stats_out = 0;
 // PC (Alt-Tab out of exclusive fullscreen, a loading screen, a debugger) used to stall the relay too, and ENet then
 // dropped the peer after 8 s (issue #3). Everything above is guarded by g_mutex once the thread runs.
 std::mutex g_mutex;
-std::thread g_pump;
+std::thread* g_pump = nullptr; // on the heap: a joinable global std::thread would terminate the game on exit
 std::atomic<bool> g_pumping{false};
 
 SOCKET local_socket() {
@@ -109,7 +109,7 @@ void forward() {
 
 void start_pump() {
   g_pumping = true;
-  g_pump = std::thread([] {
+  g_pump = new std::thread([] {
     while (g_pumping) {
       {
         std::lock_guard lock(g_mutex);
@@ -122,7 +122,11 @@ void start_pump() {
 
 void stop_pump() {
   g_pumping = false;
-  if (g_pump.joinable()) g_pump.join();
+  if (g_pump) {
+    g_pump->join();
+    delete g_pump;
+    g_pump = nullptr;
+  }
 }
 
 } // namespace

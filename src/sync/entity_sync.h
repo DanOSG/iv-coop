@@ -104,6 +104,7 @@ class EntitySync {
   // An attached child is moved by its parent: its own state stream is paused (not sent, not posed) until
   // it is detached, when the timeline restarts and the stream re-places it.
   void set_attached(std::uint32_t id, bool attached);
+  bool is_attached(std::uint32_t id) const;
 
   // --- combat (M5) ---
   // Damage our player did to follower copies since the last call (copies sit on a

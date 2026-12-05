@@ -78,8 +78,8 @@ Slot slot_of(const WireOp& o) {
     case Visible: return {14, 0};
     case ExtraOff: return {15, o.a};
     case FreezeCar: return {16, 0};
-    case CarHealth: return {17, 0};
-    case EngineHealth: return {18, 0};
+    // CarHealth / EngineHealth are not kept (class 0): applied once on arrival. Replaying an old value when a copy
+    // changes sim owner or is recreated would heal a car that has been shot up since.
     default: return {0, 0};
   }
 }

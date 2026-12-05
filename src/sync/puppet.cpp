@@ -340,6 +340,12 @@ bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat) {
         return false;
       }
       log::info("Puppet enter car timed out (seat {}); warping in", seat);
+    } else { // the climb-in finished: seated by the task, nothing to warp
+      enter_veh_ = 0;
+      vehicle_ = vehicle, seat_ = seat;
+      action_ = Action::None;
+      phase_ = seat == n::kDriverSeat ? "driving" : "passenger";
+      return true;
     }
   } else if (can_animate_enter(vehicle, seat)) {
     n::ClearCharTasks(ped_);
