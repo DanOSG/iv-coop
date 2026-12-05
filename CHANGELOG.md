@@ -10,6 +10,8 @@
   mission cars' damage, smoke and fire match; blips a mission puts on people or cars it took over (rather than
   spawned) show for everyone.
 - **Cutscenes:** the main character in a friend's copy of a cutscene wears the host's actual clothes.
+- **More of the on-screen display shows for friends:** The Ballad of Gay Tony's nitro meter in races, the results
+  screens' button prompts, The Lost and Damned's stats panel, and mission markers drawn as cylinders and spheres.
 - **The Lost and Damned:** up to three friends race as themselves in the bike races (their own bike, their own place),
   and gang wars start and finish properly when friends get there first or do the killing.
 - **The Ballad of Gay Tony:**
