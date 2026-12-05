@@ -204,6 +204,16 @@ void tick() {
         result("protagonist", g_protagonist != 0,
                std::format("model 0x{:08X} ({} expected 0x{:08X})", g_protagonist, episode::protagonist_name(target()),
                            episode::protagonist_model()));
+        if (const n::Ped p = me()) { // remote gunfire drains armour with a negative ADD_ARMOUR_TO_CHAR
+          const std::uint32_t before = n::GetCharArmour(p);
+          n::AddArmourToChar(p, 50);
+          const std::uint32_t full = n::GetCharArmour(p);
+          n::AddArmourToChar(p, static_cast<std::uint32_t>(-20));
+          const std::uint32_t drained = n::GetCharArmour(p);
+          result("armour", full >= 20 && drained == full - 20,
+                 std::format("{} + 50 -> {}, - 20 -> {}", before, full, drained));
+          if (drained > before) n::AddArmourToChar(p, static_cast<std::uint32_t>(-static_cast<std::int32_t>(drained - before)));
+        }
         coop::host(), bot("join"), go(Step::Host); // the phone comes last: an intro may hold it
       }
       break;

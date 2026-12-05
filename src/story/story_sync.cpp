@@ -9,6 +9,7 @@
 #include <variant>
 
 #include "core/log.h"
+#include "game/player_slots.h"
 #include "game/native_hooks.h"
 #include "game/natives.h"
 #include "story/story_protocol.h"
@@ -39,7 +40,7 @@ Status g_status;
 struct SendOp { std::vector<std::uint8_t> bytes; };
 struct RegisterOp { n::Handle handle; sync::EntityType type; std::uint32_t model; bool precise; };
 struct UnregisterOp { n::Handle handle; };
-struct EntityBlipOp { std::uint32_t blip; n::Handle handle; };
+struct EntityBlipOp { std::uint32_t blip; n::Handle handle; sync::EntityType type; };
 using Op = std::variant<SendOp, RegisterOp, UnregisterOp, EntityBlipOp>;
 
 std::deque<Op> g_ops;               // processed in order by host_tick
@@ -271,17 +272,18 @@ void register_hooks() {
   // Blips.
   on(0x3E7D3074, "ADD_BLIP_FOR_COORD", [](const Call& c) { blip_coord(c, BlipKind::Coord); });
   on(0x7C671162, "ADD_BLIP_FOR_CONTACT", [](const Call& c) { blip_coord(c, BlipKind::Contact); });
-  const auto entity_blip = [](const Call& c) {
+  const auto entity_blip = [](const Call& c, sync::EntityType type) {
     if (!capture(c)) return;
     const auto blip = static_cast<std::uint32_t>(c.out<std::int32_t>(1));
     if (!blip) return;
     BlipAdd add;
     add.id = blip, add.kind = BlipKind::Entity;
     g_host_blips[blip] = HostBlip{add, false, {}};
-    g_ops.push_back(EntityBlipOp{blip, c.arg<n::Handle>(0)});
+    g_ops.push_back(EntityBlipOp{blip, c.arg<n::Handle>(0), type});
   };
-  on(0x19A64C5D, "ADD_BLIP_FOR_CHAR", entity_blip);
-  on(0x6D21564D, "ADD_BLIP_FOR_CAR", entity_blip);
+  on(0x19A64C5D, "ADD_BLIP_FOR_CHAR", [=](const Call& c) { entity_blip(c, sync::EntityType::Ped); });
+  on(0x6D21564D, "ADD_BLIP_FOR_CAR", [=](const Call& c) { entity_blip(c, sync::EntityType::Vehicle); });
+  on(0x70CC1487, "ADD_BLIP_FOR_OBJECT", [=](const Call& c) { entity_blip(c, sync::EntityType::Object); });
   on(0x4F567FB, "ADD_BLIP_FOR_PICKUP", [](const Call& c) {
     if (!capture(c)) return;
     BlipAdd b;
@@ -359,7 +361,18 @@ void host_tick(bool hosting, net::Session& net, sync::EntitySync& ents) {
     } else if (auto* b = std::get_if<EntityBlipOp>(&op)) {
       const auto hb = g_host_blips.find(b->blip);
       if (hb == g_host_blips.end()) continue; // removed before we got to it
-      if (auto id = ents.id_for_handle(b->handle)) {
+      auto id = ents.id_for_handle(b->handle);
+      // A ped or car the mission took over rather than created (a street ped, a parked car) isn't networked: it
+      // matters now that it has a blip, so it's networked like a created one. Never a player's ped. Objects have
+      // no model getter, so only networked ones keep their blip.
+      if (!id && b->type == sync::EntityType::Ped && n::DoesCharExist(b->handle) &&
+          b->handle != n::GetPlayerChar(n::GetPlayerId()) && !player_slots::owns(b->handle))
+        id = ents.host_register(b->handle, b->type, n::GetCharModel(b->handle), net, /*pinned=*/true);
+      else if (const n::Ped driver = !id && b->type == sync::EntityType::Vehicle && n::DoesVehicleExist(b->handle)
+                                         ? n::GetDriverOfCar(b->handle) : -1;
+               driver != -1 && driver != n::GetPlayerChar(n::GetPlayerId()) && !player_slots::owns(driver)) // not a player's car
+        id = ents.host_register(b->handle, b->type, n::GetCarModel(b->handle), net, /*pinned=*/true);
+      if (id) {
         hb->second.add.entity = *id;
         hb->second.resolved = true;
         net.send_game(encode(hb->second.add), true);

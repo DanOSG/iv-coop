@@ -1215,8 +1215,19 @@ void tick() {
         const auto& d = msg->damage;
         if (d.kind == sync::DamageTarget::Player && d.target == ss.my_id && me && !n::IsCharDead(me) &&
             (session_settings::damage_allowed() || invasion::hostile(ss.my_role, role_of(m.from)))) {
+          // Gunfire and blasts use up armour first, as the engine does for the player's own wounds; melee and fire
+          // go straight to health. There is no set-armour native: ADD_ARMOUR_TO_CHAR takes a negative amount
+          // (checked by the self-test's "armour" step).
+          std::uint32_t amount = d.amount;
+          const bool armour_applies = (d.weapon >= 4 && d.weapon < team_fire::kWeaponFire) ||
+                                      d.weapon == team_fire::kWeaponExplosion;
+          if (const std::uint32_t armour = armour_applies ? n::GetCharArmour(me) : 0) {
+            const std::uint32_t absorbed = std::min(armour, amount);
+            n::AddArmourToChar(me, static_cast<std::uint32_t>(-static_cast<std::int32_t>(absorbed)));
+            amount -= absorbed;
+          }
           const std::uint32_t h = n::GetCharHealth(me);
-          const std::uint32_t left = h > d.amount ? h - d.amount : 0;
+          const std::uint32_t left = h > amount ? h - amount : 0;
           n::SetCharHealth(me, downed::floor_health(left));
           if (d.weapon <= 3) { // a melee hit: stagger
             const auto attacker = g_remotes.find(m.from);
@@ -1226,8 +1237,8 @@ void tick() {
             n::invoke(0x5FB31295, me); // START_CHAR_FIRE: we burn from here on (the engine does the rest)
           if (d.weapon == team_fire::kWeaponVehicle || d.weapon == team_fire::kWeaponExplosion)
             n::invoke(0x1A0F56C5, me, 0, 2000, 1, 1, 1, 0); // knocked over (SWITCH_PED_TO_RAGDOLL)
-          log::info("Took {} damage from player #{} (weapon {}), health {} -> {}", d.amount, m.from, d.weapon, h,
-                    h > d.amount ? h - d.amount : 0);
+          log::info("Took {} damage from player #{} (weapon {}), {} to armour, health {} -> {}", d.amount, m.from,
+                    d.weapon, d.amount - amount, h, left);
         } else if (d.kind == sync::DamageTarget::Entity) {
           g_entities.apply_damage(d.target, d.amount, ss.my_id);
         }
