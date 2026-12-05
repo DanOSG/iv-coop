@@ -29,7 +29,9 @@
 //   - "the player is in the target car" (IS_CHAR_IN_CAR(host, car)): also true when a partner is in it;
 //   - there is no kill counter in the script: the adapter polls the enemy arrays, credits every human that damaged an
 //     enemy that then died, and announces the tally and the payout when the war ends (l_U740 win, l_U739 loss).
-// Natives whose hashes the repo lacks (LOCATE_CHAR_*, HAS_PLAYER_COLLECTED_PICKUP, TASK_COMBAT) are not touched.
+//   - "the player is at the site / drop-off / near the enemy" (LOCATE_CHAR_* on the host, hashes from FusionFix's
+//     natives.ixx): also true when a partner is there.
+// HAS_PLAYER_COLLECTED_PICKUP and TASK_COMBAT are not touched.
 //
 // Statics, the same in all four scripts (l_U<n> = statics[n], array element i = word n + 1 + i):
 namespace ivc::activities::drug_wars {
@@ -168,6 +170,31 @@ void register_hooks() {
     for_partners([&](const Player& p) { in = in || n::IsCharInCar(p.ped, car); });
     if (in) *reinterpret_cast<std::int32_t*>(c.ctx->result) = 1;
   });
+  // "The player is in this area / near that ped": the same check asked again for each partner (marker flag off, so no
+  // extra markers are drawn). 2D: (ped, x, y, rx, ry, marker); 3D: (ped, x, y, z, rx, ry, rz, marker);
+  // CHAR_3D: (ped, other, rx, ry, rz, marker).
+  struct Locate {
+    std::uint32_t hash;
+    const char* name;
+    int args; // after the ped, before the marker flag
+  };
+  static constexpr Locate kLocates[] = {
+      {0x5BB767AD, "LOCATE_CHAR_ANY_MEANS_2D", 4}, {0x50EE161F, "LOCATE_CHAR_ON_FOOT_2D", 4},
+      {0x1DDA54EF, "LOCATE_CHAR_IN_CAR_2D", 4},    {0x0437222B, "LOCATE_CHAR_ANY_MEANS_3D", 6},
+      {0x3D003090, "LOCATE_CHAR_ON_FOOT_3D", 6},   {0x0AC92D36, "LOCATE_CHAR_IN_CAR_3D", 6},
+      {0x3E441A58, "LOCATE_CHAR_ANY_MEANS_CHAR_3D", 4}};
+  for (const Locate& l : kLocates)
+    native_hooks::on(l.hash, l.name, [&l](const Call& c) {
+      if (!ours(c) || c.result<std::int32_t>() != 0 || c.arg<n::Ped>(0) != host_ped()) return;
+      bool in = false;
+      const auto a = [&c](int i) { return c.arg<std::uint32_t>(i); }; // floats and handles pass through as raw words
+      for_partners([&](const Player& p) {
+        if (in) return;
+        in = l.args == 4 ? n::invoke<bool>(l.hash, p.ped, a(1), a(2), a(3), a(4), 0u)
+                         : n::invoke<bool>(l.hash, p.ped, a(1), a(2), a(3), a(4), a(5), a(6), 0u);
+      });
+      if (in) *reinterpret_cast<std::int32_t*>(c.ctx->result) = 1;
+    });
   // The war's payout, for the announcement (story_sync does the sharing).
   native_hooks::on(kAddScore, "ADD_SCORE", [](const Call& c) {
     if (!ours(c)) return;

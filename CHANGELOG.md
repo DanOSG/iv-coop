@@ -12,8 +12,14 @@
 - **Cutscenes:** the main character in a friend's copy of a cutscene wears the host's actual clothes.
 - **The Lost and Damned:** up to three friends race as themselves in the bike races (their own bike, their own place),
   and gang wars start and finish properly when friends get there first or do the killing.
-- **Nightclubs (The Ballad of Gay Tony):** going through a club's door no longer risks leaving a friend stuck on a
-  black screen.
+- **The Ballad of Gay Tony:**
+  - **Fight club:** everyone takes their turn in the ring against the club's fighters.
+  - **Drug wars:** friends count as much as the host: their shots start the fight, they can drive the target car
+    and make the drop-off, and the end shows who took out how many.
+  - **Races:** the race circles start the mixed skydive, speedboat and car race. Friends now race it alongside you,
+    with their own boat and car and their own place. (0.9.0 said TBoGT races were in, but that adapter never
+    engaged: these races were never the type it looked for.)
+  - **Nightclubs:** going through a club's door no longer risks leaving a friend stuck on a black screen.
 
 ## 0.10.0
 
