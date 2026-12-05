@@ -532,7 +532,14 @@ docs/
     ADD_POINT_TO_GPS_RACE_TRACK, RENDER/LOOP_RACE_TRACK) with a full resend to late joiners; `story/hud` also replays
     DISPLAY_TEXT_WITH_2/3_NUMBERS, DRAW_CHECKPOINT(_WITH_ALPHA) and sprites (DRAW_SPRITE / DRAW_TOPLEVEL_SPRITE: the
     host records each texture handle's dictionary and name from LOAD_TXD/GET_TXD/GET_TEXTURE/
-    GET_TEXTURE_FROM_STREAMED_TXD; partners load the same texture). `parachute*` and `*stattracker` always run
+    GET_TEXTURE_FROM_STREAMED_TXD; partners load the same texture). Episode HUD
+    (docs/activities/episode_hud.md): also DRAW_SPRITE_WITH_UV_COORDS (the TBoGT nitro meter, 14 args),
+    DRAW_SPRITE_WITH_FIXED_ROTATION, DRAW_CURVED_WINDOW, INIT/DRAW_FRONTEND_HELPER_TEXT, SET_SPRITES_DRAW_BEFORE_FADE,
+    DRAW_COLOURED_CYLINDER and DRAW_SPHERE; the argument limit is now 16. The wire format stays message 32: after the
+    main list an optional extension section [u16 n][n x (u16 at, command)] carries what an older receiver would
+    misdraw (unknown sprite kinds, commands over 10 args). Older receivers stop after the main list and ignore the tail,
+    older senders have no tail, and t puts each command back in draw order. No script uses the engine's on-screen
+    counters/timers, so there is no state sync for them. `parachute*` and `*stattracker` always run
     locally (the engine starts parachutelauncher for whoever boards a helicopter). Natives were picked by diffing
     the episodes' decompiled scripts against IV's.
   - **Pool (`sync/activities/pool`, on `activity_seats`):** 1v1, each player their own character; the team mode was

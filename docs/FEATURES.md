@@ -113,6 +113,6 @@ per-player traffic log every 10 s.
 ## Known gaps
 - Most 0.6.x sync features, invasions, bowling, the character creator, ambient sync and the cutscene stand-in are
   untested in play.
-- The Episodes support is new and untested in play; their own minigames and HUD meters aren't synced yet.
+- The Episodes support is new and untested in play; their own minigames aren't synced yet (their HUD meters are: docs/activities/episode_hud.md).
 - The debug overlay (F8) now stays small in a corner.
 - Not done yet: the small radio hiccup at song changes.
