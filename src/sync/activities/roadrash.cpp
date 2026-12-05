@@ -38,9 +38,7 @@
 // the stand-in by before-hooks. Racers are not seated (activity_seats): that would stop the puppet following the partner's
 // riding. The host's script keeps the race; the mod adds the grid message, a "go" and the result per partner.
 //
-// What this does NOT do (no hash in the repo; see the analysis): the script's TASK_CAR_DRIVE_TO_COORD for an AI slot
-// now lands on the puppet's rider (the vehicle sync overwrites the bike's position every frame, so it is mostly
-// invisible), and its scripted bike melee (state machine on GET_PLAYER_CHAR, controls 137/138, KNOCK_PED_OFF_BIKE) only
+// What this does NOT do (see the analysis): the script's scripted bike melee (state machine on GET_PLAYER_CHAR, controls 137/138, KNOCK_PED_OFF_BIKE) only
 // runs for the host. A partner's blows land through the engine and melee_sync as everywhere else.
 namespace ivc::activities::roadrash {
 
@@ -50,6 +48,7 @@ using native_hooks::Call;
 
 constexpr std::uint32_t kClearTasks = 0x4AB470F3, kClearTasksImmediately = 0x3C116620,
                         kTaskCarMissionCoorsTarget = 0x36D51DDF, kTaskCarMission = 0x36273536,
+                        kTaskCarDriveToCoord = 0x69715285, // FusionFix natives.ixx
                         kTaskCarTempAction = 0x11612815, kTaskCarDriveWander = 0x1E9635A9,
                         kTaskPerformSequence = 0x36A33C21, kTaskLeaveAnyCar = 0x1114089D,
                         kTaskLeaveCarImmediately = 0x7BFB484F, kWarpCharIntoCar = 0x73D3504A,
@@ -205,12 +204,13 @@ struct Redirect {
   bool by_pointer = false; // the ped / vehicle argument is the script's variable (delete / release natives)
 };
 // Natives RoadRash aims at racer slots that we have hashes for (the analysis lists each call site). Missing from the
-// repo, so not redirected: TASK_CAR_DRIVE_TO_COORD (the AI's drive order), KNOCK_PED_OFF_BIKE (melee), CREATE_*,
+// repo, so not redirected: KNOCK_PED_OFF_BIKE (melee), CREATE_*,
 // TASK_ENTER_CAR_AS_DRIVER, SET_CAR_COORDINATES, SET_CHAR_PROOFS, SET_CAR_PROOFS. To cover one, add its row here.
 constexpr Redirect kRedirects[] = {
     {kClearTasks, "CLEAR_CHAR_TASKS", 0},
     {kClearTasksImmediately, "CLEAR_CHAR_TASKS_IMMEDIATELY", 0},
     {kTaskCarMissionCoorsTarget, "TASK_CAR_MISSION_COORS_TARGET", 0, 1},
+    {kTaskCarDriveToCoord, "TASK_CAR_DRIVE_TO_COORD", 0, 1}, // the AI's drive order for its slot
     {kTaskCarMission, "TASK_CAR_MISSION", 0, 1},
     {kTaskCarTempAction, "TASK_CAR_TEMP_ACTION", 0, 1},
     {kTaskCarDriveWander, "TASK_CAR_DRIVE_WANDER", 0, 1},
