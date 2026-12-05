@@ -32,6 +32,13 @@ constexpr std::uint32_t kIsControlPressed = 0x0E635761, kHasCharGotWeapon = 0x11
 constexpr std::uint32_t kBotWeapon = 7; // the bot host gives it through player_mirror
 // Engine cutscenes (an episode's intro, a mission's) are stopped rather than waited out while the phone is wanted.
 constexpr std::uint32_t kHasCutsceneFinished = 0x4ECE1AD2, kStopCutscene = 0x50FF1428;
+// Stopping a cutscene that is still loading crashed the game (TLAD's INTROp1, 0x9CA179): only one that has loaded and
+// played a couple of seconds is stopped. Hashes from FusionFix's natives.ixx.
+constexpr std::uint32_t kHasCutsceneLoaded = 0x5DE43980, kGetCutsceneTime = 0x7DF26C8C;
+bool cutscene_stoppable() {
+  return !n::invoke<bool>(kHasCutsceneFinished) && n::invoke<bool>(kHasCutsceneLoaded) &&
+         n::invoke<std::int32_t>(kGetCutsceneTime) > 2000;
+}
 constexpr std::int32_t kControlPhoneUp = 21; // (2, 21): "up" on the phone scripts opens the phone
 constexpr std::int32_t kControlSkip = 77;    // accept: pad A; scripted intros skip on it
 constexpr std::int32_t kScreenMainMenu = 1011, kScreenClose = 1001, kIdMultiplayer = 2000, kIdHost = 2001;
@@ -196,7 +203,10 @@ void tick() {
     case Step::Settle:
       if (now - g_press_ms > 3000) { // an episode's intro: skip it rather than sit through it
         g_press_ms = now;
-        if (!n::invoke<bool>(kHasCutsceneFinished)) n::invoke(kStopCutscene), g_step_ms = now;
+        if (!n::invoke<bool>(kHasCutsceneFinished)) {
+          g_step_ms = now; // still in a cutscene: not settled
+          if (cutscene_stoppable()) n::invoke(kStopCutscene);
+        }
       }
       if (!me()) g_step_ms = now; // the world is (re)loading
       else if (in_step > kSettleMs) {
@@ -229,7 +239,7 @@ void tick() {
         next_episode();
       } else if (now - g_press_ms > 3000) {
         g_press_ms = now;
-        if (!n::invoke<bool>(kHasCutsceneFinished)) n::invoke(kStopCutscene); // don't sit through a cutscene
+        if (cutscene_stoppable()) n::invoke(kStopCutscene); // don't sit through a cutscene
       }
       break;
     }
