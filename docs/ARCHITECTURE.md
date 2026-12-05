@@ -334,8 +334,7 @@ docs/
     host today, so on partners freeze/force have nothing to act on yet: they are carried and replayed when a copy
     is live (migration), and the host's own copy already ran the call. Forces are never merged or kept (one per
     50 ms per entity); freeze/health/lights are kept and resent to late joiners.
-  - Left: task forwarding for mission entities, objects, the free-cutscene
-    option, fire not visible on player-ped partners (START_CHAR_FIRE on an extra player
+  - Left: task forwarding for mission entities, objects, fire not visible on player-ped partners (START_CHAR_FIRE on an extra player
     ped: the ragdoll mirrors but no flames show; cosmetic), molotov/fire damage between players (done since: `team_fire` kWeaponFire). ✅ In a joiner's copy of a cutscene the
     protagonist wears the host's real outfit, copied from the host's puppet after the model swap (`cutscene_begin`).
 - **M7:** cutscenes and scripted cameras, mission teleport/"join host".
@@ -742,7 +741,9 @@ docs/
       for 8 players (everything is still broadcast to everyone); Steam search shows only one lobby (the first match)
       with no browser or invite; a host can't pick who may invade; the melee switch above; all of it needs in-game
       testing (two Steam accounts, or the bot with `--invader` for the admission rules).
-- **Late: "free cutscenes" option** (host toggle, off by default). During cutscenes, joiners see the cutscene from
+- ✅ **"Free cutscenes"** (no toggle needed): this became the default cutscene design (see "M7 cutscene findings"): a
+  joiner's own character is the cutscene double, visible to everyone and steered by the joiner while the player ped
+  acts in the scene, and the host's machine never hides partners. The original plan, kept for reference: (host toggle, off by default). During cutscenes, joiners see the cutscene from
   its camera as usual, but their characters stay visible and controllable in the scene instead of being hidden and
   frozen. Needs: keep remote peds streamed and unfrozen during `.cut` playback, keep sending/applying their state, and
   keep the local joiner's input live while the cutscene camera holds the view. The default stays as in the
