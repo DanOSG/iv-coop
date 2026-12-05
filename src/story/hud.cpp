@@ -17,7 +17,8 @@ namespace ivc::story::hud {
 namespace {
 using native_hooks::Call;
 
-constexpr int kMaxArgs = 10, kMaxStrings = 3;
+constexpr int kMaxArgs = 16, kMaxStrings = 3; // DRAW_SPRITE_WITH_UV_COORDS takes 14
+constexpr int kV1MaxArgs = 10; // what builds before the extension section understood
 constexpr DWORD kSendMs = 100, kStaleMs = 600;
 constexpr std::uint32_t kSetTextRenderId = 0x2B1B0290;
 
@@ -61,6 +62,14 @@ constexpr Kind kKinds[] = {
     {0x746C06E8, "DISPLAY_TEXT_WITH_3_NUMBERS", 6, {2, -1, -1}},
     {0x29FC3E19, "DRAW_CHECKPOINT", 7, {-1, -1, -1}},
     {0x26810BE3, "DRAW_CHECKPOINT_WITH_ALPHA", 8, {-1, -1, -1}},
+    // Episode meters, prompts and mission markers (docs/activities/episode_hud.md). An old receiver replays these
+    // through its generic path, which is harmless.
+    {0x4B684D0B, "DRAW_CURVED_WINDOW", 5, {-1, -1, -1}},
+    {0x617B191D, "INIT_FRONTEND_HELPER_TEXT", 0, {-1, -1, -1}},
+    {0x44E14770, "DRAW_FRONTEND_HELPER_TEXT", 3, {0, 1, -1}},
+    {0x615959BA, "SET_SPRITES_DRAW_BEFORE_FADE", 1, {-1, -1, -1}},
+    {0x309860C4, "DRAW_COLOURED_CYLINDER", 9, {-1, -1, -1}},
+    {0x769F6E66, "DRAW_SPHERE", 4, {-1, -1, -1}},
 };
 
 struct Command {
@@ -89,7 +98,15 @@ DWORD g_draw_at = 0;
 constexpr std::uint32_t kLoadTxd = 0x52FC763A, kGetTxd = 0x15D668D0, kGetTexture = 0x0F5D1937,
                         kGetStreamedTexture = 0x32C24491, kRequestStreamedTxd = 0x7C7B1237,
                         kHasStreamedTxdLoaded = 0x5F9C43D4;
-constexpr std::uint32_t kSpriteKinds[] = {0x6ADD40EC /* DRAW_SPRITE */, 0x1849408D /* DRAW_TOPLEVEL_SPRITE */};
+constexpr std::uint32_t kSpriteKinds[] = {0x6ADD40EC /* DRAW_SPRITE */, 0x1849408D /* DRAW_TOPLEVEL_SPRITE */,
+                                          0x7CB404D4 /* DRAW_SPRITE_WITH_FIXED_ROTATION, 10 args */,
+                                          0x2D1D17C9 /* DRAW_SPRITE_WITH_UV_COORDS, 14 args: the TBoGT nitro meter */};
+constexpr int kSpriteArgs[] = {10, 10, 10, 14};
+// Older receivers replay every command they don't know with its host texture handle, which is a bad draw (or worse)
+// on their machine. So sprite kinds they never heard of travel in the extension section after the list, which they ignore.
+bool is_sprite(std::uint32_t hash);
+bool is_v1_sprite(std::uint32_t hash) { return hash == kSpriteKinds[0] || hash == kSpriteKinds[1]; }
+bool needs_ext(const Command& c) { return is_sprite(c.hash) ? !is_v1_sprite(c.hash) : c.argc > kV1MaxArgs; }
 struct TextureName {
   std::string txd, name;
   bool streamed;
@@ -104,6 +121,12 @@ bool is_sprite(std::uint32_t hash) {
   return false;
 }
 
+int sprite_args(std::uint32_t hash) {
+  for (int i = 0; i < 4; ++i)
+    if (kSpriteKinds[i] == hash) return kSpriteArgs[i];
+  return 10;
+}
+
 void capture_sprite(const Call& c, std::uint32_t hash) {
   if (!g_hosting || !is_story_script(c.script)) return;
   for (const auto& s : g_render_target_scripts)
@@ -112,8 +135,8 @@ void capture_sprite(const Call& c, std::uint32_t hash) {
   if (it == g_textures.end()) return;
   Command cmd;
   cmd.hash = hash;
-  cmd.argc = 10;
-  for (int i = 0; i < 10; ++i) cmd.args[i] = c.arg<std::uint32_t>(i);
+  cmd.argc = static_cast<std::uint8_t>(sprite_args(hash));
+  for (int i = 0; i < cmd.argc; ++i) cmd.args[i] = c.arg<std::uint32_t>(i);
   cmd.string_arg = {0, 0, 0};
   cmd.strings = {make_key(it->second.txd), make_key(it->second.name), make_key(it->second.streamed ? "s" : "t")};
   if (g_frame.size() < 256) g_frame.push_back(cmd);
@@ -150,20 +173,51 @@ void capture(const Call& c, const Kind& k) {
   if (g_frame.size() < 256) g_frame.push_back(cmd);
 }
 
+void put_command(net::Writer& w, const Command& c) {
+  w.put(c.hash).put(c.argc);
+  for (int i = 0; i < c.argc; ++i) w.put(c.args[i]);
+  for (int s = 0; s < kMaxStrings; ++s) {
+    w.put(c.string_arg[s]);
+    if (c.string_arg[s] >= 0) w.put(c.strings[s]);
+  }
+}
+
+bool get_command(net::Reader& r, Command& c) {
+  r.get(c.hash), r.get(c.argc);
+  if (c.argc > kMaxArgs) return false;
+  for (int a = 0; a < c.argc; ++a) r.get(c.args[a]);
+  for (int s = 0; s < kMaxStrings; ++s) {
+    r.get(c.string_arg[s]);
+    if (c.string_arg[s] >= 0) r.get(c.strings[s]);
+  }
+  return r.ok();
+}
+
+// Wire format: [Hud][0][u16 count][count commands], then (new) an extension section [u16 n][n x (u16 at, command)]
+// holding what an older receiver would misdraw: sprite kinds it doesn't know (it would draw them with the host's
+// texture handle) and commands over 10 arguments (it rejects the whole list for those). `at` is how many main-list
+// commands came before, so the receiver restores draw order. Older receivers stop after the main list and ignore the
+// tail; an older sender simply has no tail.
 std::vector<std::uint8_t> encode(const std::vector<Command>& list) {
   net::Writer w;
-  w.put(StoryMsg::Hud).put(std::uint8_t{0}).put(static_cast<std::uint16_t>(list.size()));
+  std::vector<std::pair<std::uint16_t, const Command*>> ext;
+  std::uint16_t main_count = 0;
   for (const Command& c : list) {
-    w.put(c.hash).put(c.argc);
-    for (int i = 0; i < c.argc; ++i) w.put(c.args[i]);
-    for (int s = 0; s < kMaxStrings; ++s) {
-      w.put(c.string_arg[s]);
-      if (c.string_arg[s] >= 0) w.put(c.strings[s]);
+    if (needs_ext(c)) ext.emplace_back(main_count, &c);
+    else ++main_count;
+  }
+  w.put(StoryMsg::Hud).put(std::uint8_t{0}).put(main_count);
+  for (const Command& c : list)
+    if (!needs_ext(c)) put_command(w, c);
+  if (!ext.empty()) {
+    w.put(static_cast<std::uint16_t>(ext.size()));
+    for (const auto& [at, c] : ext) {
+      w.put(at);
+      put_command(w, *c);
     }
   }
   return std::move(w.data());
 }
-
 } // namespace
 
 void register_hooks() {
@@ -183,6 +237,8 @@ void register_hooks() {
   });
   native_hooks::on(kSpriteKinds[0], "DRAW_SPRITE", [](const Call& c) { capture_sprite(c, kSpriteKinds[0]); });
   native_hooks::on(kSpriteKinds[1], "DRAW_TOPLEVEL_SPRITE", [](const Call& c) { capture_sprite(c, kSpriteKinds[1]); });
+  native_hooks::on(kSpriteKinds[2], "DRAW_SPRITE_WITH_FIXED_ROTATION", [](const Call& c) { capture_sprite(c, kSpriteKinds[2]); });
+  native_hooks::on(kSpriteKinds[3], "DRAW_SPRITE_WITH_UV_COORDS", [](const Call& c) { capture_sprite(c, kSpriteKinds[3]); });
   native_hooks::on(kSetTextRenderId, "SET_TEXT_RENDER_ID", [](const Call& c) {
     if (g_hosting && is_story_script(c.script)) g_render_target_scripts.push_back(c.script);
   });
@@ -211,17 +267,24 @@ void client_apply(std::span<const std::uint8_t> msg) {
   std::vector<Command> list;
   for (int i = 0; i < count && r.ok(); ++i) {
     Command c;
-    r.get(c.hash), r.get(c.argc);
-    if (c.argc > kMaxArgs) return;
-    for (int a = 0; a < c.argc; ++a) r.get(c.args[a]);
-    for (int s = 0; s < kMaxStrings; ++s) {
-      r.get(c.string_arg[s]);
-      if (c.string_arg[s] >= 0) r.get(c.strings[s]);
-    }
+    if (!get_command(r, c)) return;
     list.push_back(c);
   }
   if (!r.ok()) return;
-  g_draw = std::move(list);
+  std::uint16_t ext = 0;
+  if (r.remaining() >= sizeof(ext) && r.get(ext)) { // the extension section: absent from older senders
+    std::vector<Command> merged;
+    std::size_t next = 0;
+    for (int i = 0; i < ext; ++i) {
+      std::uint16_t at = 0;
+      Command c;
+      if (!r.get(at) || !get_command(r, c)) return;
+      for (; next < list.size() && next < at; ++next) merged.push_back(list[next]);
+      merged.push_back(c);
+    }
+    for (; next < list.size(); ++next) merged.push_back(list[next]);
+    list = std::move(merged);
+  }  g_draw = std::move(list);
   g_draw_at = GetTickCount();
 }
 
