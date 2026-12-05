@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cctype>
 #include <deque>
 #include <optional>
 #include <map>
@@ -224,18 +225,24 @@ void apply_text(const Text& t) {
 
 void configure(const Settings& s) { g_cfg = s; }
 
-bool is_story_script(const std::string& name) {
-  if (name.empty()) return false;
+bool is_story_script(const std::string& raw) {
+  if (raw.empty()) return false;
+  const auto lower = [](std::string t) {
+    for (char& ch : t) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return t;
+  };
+  const std::string name = lower(raw); // script names and patterns compare case-insensitively
   // Always local, whatever the ini says: the phone (every player needs theirs, e.g. for
   // the co-op menu while joined); TBoGT's parachute (the engine starts parachutelauncher for whoever boards a
   // helicopter, and it runs parachute_player, the player's own parachute); the episodes' stat trackers; street vendors
   // (nutvendor, burgervendor, magvendor don't match the ini's vendor*); TBoGT's nightclub dancing, which a local
   // nightclub script starts after taking the player's control away; base jumps, each player with their own score.
-  static const char* kAlwaysLocal[] = {"spcellphone*", "parachute*", "*stattracker", "*vendor", "dancing", "basejump*"};
+  static const char* kAlwaysLocal[] = {"spcellphone*", "parachute*", "*stattracker", "*vendor", "dancing", "clubsecurity",
+                                       "basejump*"};
   for (const char* p : kAlwaysLocal)
     if (wildcard(p, name)) return false;
   for (const auto& p : g_cfg.local_scripts)
-    if (wildcard(p, name)) return false;
+    if (wildcard(lower(p), name)) return false;
   return true;
 }
 
