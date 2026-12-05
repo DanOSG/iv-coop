@@ -602,6 +602,47 @@ docs/
     stop the puppet following the partner's driving). Places come from lap, checkpoint, distance as in `sub_2125`; each
     partner gets theirs by message and phone text. Car/bike types 0-2 only; any layout mismatch leaves the race vanilla.
     TLAD RoadRash is not handled (6 AI racers, different struct, combat).
+    **Correction (found while reading `racesp` for the triathlon below):** the three TBoGT race circles all start the *mixed*
+    race (`l_U877._fU852` = 7, parachute / boat / car); the car-race data (types 3-6) is unreachable in this game version, so
+    this adapter's type 0-2 check never passes and races stay vanilla (it logs "stay vanilla"). The mixed race is the next entry.
+  - **Triathlon (TBoGT `racesp` type 7, `sync/activities/triathlon`, message 85):** the host skydives from a helicopter (leg 1,
+    land in the water), races a speedboat (leg 2) and a car (leg 3) against three AI racers; AI skydivers, the parachute table
+    `g_U2692` and the per-slot boats/cars are script and engine state, so partners are *extra racers beside the script's four*
+    instead of taking AI slots. Up to three partners near the start when the grid is populated (stage 0, sub-stage 5) are
+    entered; they skip the dive and join when the host lands (host racer's next checkpoint `_fU52` reaches 1): each partner's own
+    game builds a boat of the slot's model beside that slot's boat spot (the host sends model/position, as races.cpp does for
+    grid cars) and warps them in; on the first leg-3 checkpoint the car of the slot's model is built at the car spot. Their
+    progress is the script's own checkpoint list (found in the statics by its first checkpoint, 20 m / z 40, in order, one
+    skipped tolerated) read from the partner's puppet position; the host and AI racers come from the racer array (`_fU52`,
+    `_fU72` = 5). Places = finish time, then checkpoint, then distance; a finishing partner is told their place at once, and
+    when the script ends (the host or an AI finished, or a wreck: the script ends the race when any of its racers finishes) the
+    results go to everyone by phone text and the partners are put back where they were. `tbogt.cpp` holds the shared outbox
+    and message 86 (move / text / heading), `tbogt::host_tick` only records that we host. **To verify in game:** the layout
+    probes (log lines "Triathlon: ..." name the failing one), partners' boats appearing beside the AI boats and the warp in,
+    the boat to car hand-over, that a partner in the water near the host's landing doesn't affect the script, and the way home.
+  - **Fight club (TBoGT `fightclubring`, `sync/activities/fight_club`):** the script has one human (`sub_1354` =
+    `GET_PLAYER_CHAR`) who fights AI opponents one at a time, a fight won when the opponent is injured (by anyone). With the
+    $100 fight chosen (`l_U963 == 4`, `l_U1013 == 1`) and a partner within 20 m, the humans take turns being "the player":
+    for `fightclubring` only, `GET_PLAYER_CHAR` returns the active partner's puppet, so the opponent's `TASK_COMBAT`, the
+    health gate and the ring disqualification follow them. A turn is one fight (`l_U1133` leaves 2); the post-round menu, the
+    belt scene and the exit (`l_U1133` 4/5, `l_U963` 8) are the host's. The fighter stands at `l_U151`, the others at
+    `l_U982` (host: moved here; partner: message 86 move); the script's own `SET_CHAR_COORDINATES`/`SET_CHAR_HEADING` on the
+    active puppet go to that partner's real character. A dead or vanished active partner loses the turn after 1.5 s (a dead
+    "player" stalls the script's main loop). Human vs human and betting partners are not done (the opponent slot is a script
+    ped with script-set health; no second human seat; venues.md 3.3). **To verify in game:** the rotation after a win, the
+    partner standing in the ring with the opponent attacking *them*, melee damage to and from a partner reaching the script's
+    copy, the host moved aside, and the exit.
+  - **Drug wars (TBoGT `DrugWarsDeal/Pickup/Convoy/Shipment`, `sync/activities/drug_wars`):** the four wars share one code
+    base and statics (state `l_U886`, win `l_U740`, lose `l_U739`, enemy peds `l_U1249/1275/1439/1562`); enemies are networked
+    mission entities and a wave ends when its peds are injured, so kills by partners already count; the payout is the host's
+    `ADD_SCORE` (mirrored by `story_sync`). What looked only at the host's player is widened: `HAS_CHAR_BEEN_DAMAGED_BY_CHAR` /
+    `HAS_CAR_BEEN_DAMAGED_BY_CHAR` with the host as attacker also answer for partners (their first shot or ram starts the
+    fight), `IS_CHAR_IN_CAR(host, car)` also for partners (convoy / pickup target car). A per-human kill tally is built by
+    polling the enemy arrays and crediting whoever damaged an enemy that then died; at win/loss it is announced with the
+    payout. There is no kill counter or shared timer in the script to sync. **Not done, no hash in the repo:** the `LOCATE_CHAR_*`
+    unions (drop-off, site triggers, despawn distance), partners collecting the loot (`HAS_PLAYER_COLLECTED_PICKUP`), retargeting
+    car-borne enemies (`TASK_COMBAT`). **To verify in game:** that damage by a partner is attributed to their puppet in the host's
+    copy of the enemy (otherwise the tally shows only the host), and the war ending with the partners near.
   - **Hook safety:** `native_hooks::install` skips any handler inside the protected region; no-op natives such as
     SET_PLAYER_INVISIBLE_TO_AI point at a shared engine stub (0x4016A0) that the engine calls everywhere, and
     hooking it crashed the game at startup.
