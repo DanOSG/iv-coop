@@ -48,6 +48,7 @@
 #include "sync/attach_sync.h"
 #include "sync/bowling_sync.h"
 #include "sync/drunk_sync.h"
+#include "story/area_clear.h"
 #include "story/pickups.h"
 #include "sync/radio_sync.h"
 #include "sync/regroup.h"
@@ -925,6 +926,7 @@ void tick() {
         story::clear();
         ped_looks::clear();
         vehicle_props::clear();
+        story::area_clear::clear();
         g_mission_cars.clear();
         steam_relay::stop();
         steam::leave_lobby();
@@ -1132,7 +1134,7 @@ void tick() {
       }
       // Invaders take no part in the host's story: its objectives, text, blips, payouts, cutscenes, scenes,
       // sounds, radio and regroups are dropped. The world itself (entities, vehicles, players) still arrives.
-      if (is_invader && (story::is_story_msg(m.data) || story::sounds::is_msg(m.data) || story::pickups::is_msg(m.data) ||
+      if (is_invader && (story::is_story_msg(m.data) || story::sounds::is_msg(m.data) || story::pickups::is_msg(m.data) || story::area_clear::is_msg(m.data) ||
                          story::scene_cam::is_msg(m.data) || story::fx::is_msg(m.data) ||
                          story::npc_anims::is_msg(m.data) || regroup::is_msg(m.data) || radio_sync::is_msg(m.data) ||
                          drunk_sync::is_msg(m.data) || bowling_sync::is_msg(m.data) ||
@@ -1195,6 +1197,10 @@ void tick() {
       }
       if (session_settings::is_msg(m.data)) {
         session_settings::on_message(m);
+        continue;
+      }
+      if (story::area_clear::is_msg(m.data)) {
+        story::area_clear::on_message(m);
         continue;
       }
       if (story::pickups::is_msg(m.data)) {
@@ -1312,6 +1318,7 @@ void tick() {
     sync::ambient::tick(now, true, g_was_host, session_settings::current().ambient_sync, ss.my_id, positions, g_entities, net);
     g_entities.tick(now, ss.my_id, g_was_host, positions, net);
     vehicle_props::tick(true, g_was_host, g_entities, net);
+    story::area_clear::tick(true, g_was_host, g_entities, positions, net);
     for (const auto& hit : g_entities.collect_hits(me)) {
       net.send_game(sync::encode_damage({hit.kind, hit.target, hit.amount, local ? local->weapon : 0}), true);
       log::info("Hit entity {} for {}", hit.target, hit.amount);
@@ -1323,7 +1330,7 @@ void tick() {
     g_lobby_flag = false;
   }
   if (!active) story::host_tick(false, net, g_entities), ped_looks::host_tick(false, net, g_entities); // no session: capture stays off
-  if (!active) vehicle_props::tick(false, false, g_entities, net);
+  if (!active) vehicle_props::tick(false, false, g_entities, net), story::area_clear::tick(false, false, g_entities, {}, net);
   if (!active) sync::ambient::tick(now, false, false, false, 0, {}, g_entities, net); // restores density
   if (me) g_my_last_health = n::GetCharHealth(me);
   const auto entities = g_entities.status();

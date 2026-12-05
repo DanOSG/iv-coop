@@ -71,7 +71,7 @@ CATEGORIES = {
     "area_clears": ["CLEAR_AREA", "CLEAR_AREA_OF_CARS", "CLEAR_AREA_OF_COPS", "CLEAR_AREA_OF_OBJECTS"],
 }
 
-# Natives a sync feature now handles (2026-10-27: npc_anims, attach_sync, fx, sounds, vehicle_props,
+# Natives a sync feature now handles (2026-10-27, plus area clears and physics ops later: npc_anims, attach_sync, fx, sounds, vehicle_props,
 # ped_looks, pickups, drunk_sync). Kept in CATEGORIES for the static ranking; left out of the mod's
 # coverage hooks, which count only what is still unsynced.
 SYNCED = {
@@ -81,11 +81,11 @@ SYNCED = {
     *[n for n in CATEGORIES["explosions_fire"] if n not in ("FIRE_SINGLE_BULLET", "FIRE_PED_WEAPON")],
     *[n for n in CATEGORIES["particles"] if n != "SMASH_GLASS_ON_OBJECT"],
     *CATEGORIES["sounds"],
-    *[n for n in CATEGORIES["vehicle_state"] if n not in ("SET_CAR_HEALTH", "SET_ENGINE_HEALTH", "FREEZE_CAR_POSITION",
-                                                         "APPLY_FORCE_TO_CAR", "START_PLAYBACK_RECORDED_CAR",
+    *[n for n in CATEGORIES["vehicle_state"] if n not in ("START_PLAYBACK_RECORDED_CAR",
                                                          "START_PLAYBACK_RECORDED_CAR_USING_AI")],
-    *[n for n in CATEGORIES["ped_looks"] if n not in ("FREEZE_CHAR_POSITION", "APPLY_FORCE_TO_PED")],
-    "SET_OBJECT_VISIBLE", "SET_OBJECT_COLLISION", "SET_OBJECT_DYNAMIC", "PLAY_OBJECT_ANIM",
+    *CATEGORIES["ped_looks"],  # incl. FREEZE_CHAR_POSITION, APPLY_FORCE_TO_PED (ped_looks, message 54 sub 3)
+    *CATEGORIES["object_state"],  # incl. FREEZE_OBJECT_POSITION, APPLY_FORCE_TO_OBJECT, SET_OBJECT_LIGHTS
+    *CATEGORIES["area_clears"],  # story/area_clear, message 87
     *CATEGORIES["pickups"],
     "SET_PED_IS_DRUNK", "SET_DRUNK_CAM",
 }
