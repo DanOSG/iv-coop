@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.0
+
+- **Invite friends through Steam:** while hosting, open the Steam overlay, right-click a friend and choose Invite to
+  game. Accepting joins your game (Steam starts GTA IV if it isn't running).
+- **Getting in and out of cars:** friends now open the door and climb in or out instead of popping into the seat.
+- **Armour works against friends' gunfire** and explosions, using it up before health like any other hit.
+- **More of the story syncs:** missions that clear an area of traffic, people or police now clear it for everyone;
+  mission cars' damage, smoke and fire match; blips a mission puts on people or cars it took over (rather than
+  spawned) show for everyone.
+- **Cutscenes:** the main character in a friend's copy of a cutscene wears the host's actual clothes.
+- **The Lost and Damned:** up to three friends race as themselves in the bike races (their own bike, their own place),
+  and gang wars start and finish properly when friends get there first or do the killing.
+- **Nightclubs (The Ballad of Gay Tony):** going through a club's door no longer risks leaving a friend stuck on a
+  black screen.
+
 ## 0.10.0
 
 - **More characters:** Multiplayer > Character > Model now offers ordinary city looks as well as the multiplayer
