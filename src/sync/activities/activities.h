@@ -13,6 +13,9 @@
 //   air_hockey    TLAD / TBoGT 1v1: a partner takes the far seat, paddle 1 driven from their input
 //   roadrash      TLAD bike race (message 83): partners take AI grid slots, each on their own bike with their own place
 //   gangwars      TLAD gang wars: a partner starting the fight moves the host's war script on (no message)
+//   fight_club    TBoGT: the humans take turns being "the player" against the AI fighters (message 86 for partners)
+//   drug_wars     TBoGT: partners count as the player for the wars' checks; per-human kill tally
+//   triathlon     TBoGT racesp type 7 (parachute, boat, car): partners race beside the script's four (message 85)
 // Bowling is sync/bowling_sync (up to 4, each their own bowler). docs/activities/ has the research per script.
 
 #include <cstdint>
