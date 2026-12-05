@@ -614,6 +614,13 @@ bool cutscene_begin() {
   // the others see); the player ped becomes the cutscene's actor.
   if (!sync::cutscene_double::begin()) return false;
   if (!swap_player_model(episode::protagonist_model())) return false; // "player": streaming, try next frame
+  // Dressed as the host really is (their puppet wears the host's outfit, on the same model), not the default clothes.
+  const auto host = g_remotes.find(net::kHostId);
+  const n::Ped hp = host != g_remotes.end() ? host->second.puppet.ped() : 0;
+  const n::Ped actor = n::GetPlayerChar(n::GetPlayerId());
+  if (hp && actor && n::DoesCharExist(hp) && n::GetCharModel(hp) == n::GetCharModel(actor))
+    for (std::uint32_t c = 0; c < n::kPedComponents; ++c)
+      n::SetCharComponentVariation(actor, c, n::GetCharDrawableVariation(hp, c), n::GetCharTextureVariation(hp, c));
   return true;
 }
 bool cutscene_end() {

@@ -320,7 +320,8 @@ docs/
     captured too, but objects keep their blip only if already networked (no object model getter).
   - Left: task forwarding for mission entities, objects, the free-cutscene
     option, fire not visible on player-ped partners (START_CHAR_FIRE on an extra player
-    ped: the ragdoll mirrors but no flames show; cosmetic), molotov/fire damage between players, matching the host's outfit in cutscenes.
+    ped: the ragdoll mirrors but no flames show; cosmetic), molotov/fire damage between players (done since: `team_fire` kWeaponFire). ✅ In a joiner's copy of a cutscene the
+    protagonist wears the host's real outfit, copied from the host's puppet after the model swap (`cutscene_begin`).
 - **M7:** cutscenes and scripted cameras, mission teleport/"join host".
 - **M8:** mission audit: play IV start to finish with 4 players and fill in `docs/missions.md`, applying
   concessions as needed.
