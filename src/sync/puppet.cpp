@@ -39,10 +39,9 @@ constexpr std::uint32_t kEnterTimeoutMs = 3000; // not in the seat by then: warp
 constexpr std::uint32_t kLeaveTimeoutMs = 2000; // still in the car by then: warp out
 // TASK_LEAVE_ANY_CAR(ped) and TASK_LEAVE_CAR_IMMEDIATELY(ped, car): hashes as used in activities/races.cpp.
 constexpr std::uint32_t kTaskLeaveAnyCar = 0x1114089D, kTaskLeaveCarImmediately = 0x7BFB484F;
-// TASK_ENTER_CAR_AS_DRIVER(ped, car, timeout_ms) and TASK_ENTER_CAR_AS_PASSENGER(ped, car, timeout_ms, seat): the
-// call shapes come from the decompiled scripts, but no hash for them exists anywhere in this repo, and hashes can't
-// be computed. While they are 0 the puppet is warped into the car as before; fill them in to turn the animation on.
-constexpr std::uint32_t kTaskEnterCarAsDriver = 0, kTaskEnterCarAsPassenger = 0;
+// TASK_ENTER_CAR_AS_DRIVER(ped, car, timeout_ms) and TASK_ENTER_CAR_AS_PASSENGER(ped, car, timeout_ms, seat): call shapes
+// from the decompiled scripts, hashes from FusionFix's natives.ixx. Set to 0 to go back to warping in.
+constexpr std::uint32_t kTaskEnterCarAsDriver = 0x5BF03315, kTaskEnterCarAsPassenger = 0x0A2C70AF;
 bool enter_tasks_known() { return kTaskEnterCarAsDriver != 0 && kTaskEnterCarAsPassenger != 0; }
 
 float angle_diff(float a, float b) { return std::fabs(std::fmod(a - b + 540.0f, 360.0f) - 180.0f); }
