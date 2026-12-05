@@ -2,6 +2,9 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <cwchar>
+
 #include <deque>
 #include <format>
 
@@ -78,6 +81,37 @@ const char* lobby_data(std::uint64_t lobby, const char* key) {
   return v ? v : "";
 }
 
+// Steam invites (ISteamFriends GameLobbyJoinRequested_t, callback 333): a friend invited us to their lobby from the
+// Steam overlay and we accepted. The game already runs Steam's callback dispatch, so we register an object laid out
+// like the SDK's CCallbackBase (same virtuals in the same order, so MSVC gives it the same vtable) through
+// SteamAPI_RegisterCallback. A cold start from an invite carries "+connect_lobby <id>" on the command line instead.
+struct LobbyJoinRequested {
+  std::uint64_t lobby;
+  std::uint64_t friend_id;
+};
+class InviteCallback {
+ public:
+  virtual void Run(void* param) {
+    const auto* r = static_cast<const LobbyJoinRequested*>(param);
+    g_invite = r->lobby, g_invite_from = r->friend_id;
+  }
+  virtual void Run(void* param, bool /*io_failure*/, std::uint64_t /*call*/) { Run(param); }
+  virtual int GetCallbackSizeBytes() { return sizeof(LobbyJoinRequested); }
+  std::uint8_t flags = 0;
+  int callback = 0;
+  static std::atomic<std::uint64_t> g_invite, g_invite_from;
+};
+std::atomic<std::uint64_t> InviteCallback::g_invite{0}, InviteCallback::g_invite_from{0};
+InviteCallback g_invite_cb;
+constexpr int kGameLobbyJoinRequested = 333;
+
+std::uint64_t lobby_from_command_line() {
+  const std::wstring cmd = GetCommandLineW();
+  const auto at = cmd.find(L"+connect_lobby");
+  if (at == std::wstring::npos) return 0;
+  return std::wcstoull(cmd.c_str() + at + 14, nullptr, 10);
+}
+
 } // namespace
 
 bool init() {
@@ -105,6 +139,16 @@ bool init() {
   g_utils = iface(find, user, {"SteamUtils010", "SteamUtils009"}, "utils");
   g_ok = g_user && g_friends && g_matchmaking && g_networking && g_utils;
   if (g_ok) log::info("Steam: ready as '{}' ({})", persona_name(), my_id());
+  if (g_ok) {
+    if (const auto reg = fn<void(__cdecl*)(void*, int)>("SteamAPI_RegisterCallback")) {
+      reg(&g_invite_cb, kGameLobbyJoinRequested);
+      log::info("Steam: listening for invites");
+    }
+    if (const std::uint64_t lobby = lobby_from_command_line()) {
+      InviteCallback::g_invite = lobby;
+      log::info("Steam: started from an invite to lobby {}", lobby);
+    }
+  }
   return g_ok;
 }
 
@@ -227,8 +271,22 @@ void leave_lobby() {
   g_lobby = 0;
 }
 
+std::optional<Invite> take_invite() {
+  const std::uint64_t lobby = InviteCallback::g_invite.exchange(0);
+  if (!lobby) return std::nullopt;
+  Invite i{lobby, InviteCallback::g_invite_from.exchange(0), {}};
+  if (i.from) {
+    const auto name = fn<const char*(__cdecl*)(void*, std::uint64_t)>("SteamAPI_ISteamFriends_GetFriendPersonaName");
+    if (const char* s = name ? name(g_friends, i.from) : nullptr) i.from_name = s;
+  }
+  return i;
+}
+
 void tick() {
   if (!g_ok) return;
+  // Delivers callbacks (invites) whether or not the game pumps them this frame; each is still delivered once.
+  static const auto run_callbacks = fn<void(__cdecl*)()>("SteamAPI_RunCallbacks");
+  if (run_callbacks) run_callbacks();
   for (auto it = g_pending.begin(); it != g_pending.end();) {
     bool failed = false;
     if (it->what == Pending::Create) {

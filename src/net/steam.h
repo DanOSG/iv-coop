@@ -50,6 +50,13 @@ bool p2p_read(std::vector<std::uint8_t>& out, std::uint64_t& from);
 void p2p_accept(std::uint64_t from);
 void p2p_close(std::uint64_t with);
 
+// A Steam invite we accepted (from the overlay, or the command line the game was started with): join that lobby.
+struct Invite {
+  std::uint64_t lobby = 0, from = 0;
+  std::string from_name;
+};
+std::optional<Invite> take_invite();
+
 // Every frame: advances pending Steam calls.
 void tick();
 std::optional<LobbyResult> poll();

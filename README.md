@@ -48,6 +48,8 @@ from their official downloads to save you downloading it separately.
 Use your in-game phone and open **Multiplayer**.
 
 - **Host:** choose **Host**. You get a **6-digit password**. Share it with your friends.
+- **Or invite through Steam:** once you're hosting, open the Steam overlay (Shift+Tab), right-click a friend and
+  choose **Invite to game**. When they accept, their game joins yours (if GTA IV isn't running yet, Steam starts it).
 - **Join:** choose **Join** and enter the host's password. The connection goes through Steam, so nobody has to open
   router ports.
 - **Leave** when you are done, or **Go to host** if you got separated.

@@ -557,6 +557,18 @@ void handle_phone() {
     if (net.status().mode == net::Mode::Hosting) steam::find_lobby(g_password);
   }
 
+  if (const auto inv = steam::take_invite()) { // accepted a friend's invite in the Steam overlay
+    const std::string who = inv->from_name.empty() ? "a friend" : inv->from_name;
+    if (net.status().mode != net::Mode::Idle) {
+      phone::notify(who + " invited you to co-op. Leave this game first (phone > Multiplayer > Leave), then accept again.");
+    } else {
+      log::info("Steam: joining lobby {} from {}'s invite", inv->lobby, who);
+      g_invading = false;
+      steam::join_lobby(inv->lobby);
+      phone::notify("Joining " + who + "'s game...");
+    }
+  }
+
   while (auto r = steam::poll()) {
     switch (r->kind) {
       case steam::LobbyResult::Created: {
