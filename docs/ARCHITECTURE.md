@@ -629,7 +629,24 @@ docs/
     `WARP_CHAR_INTO_CAR`, `DELETE_*`) is aimed at the stand-in by before-hooks. Racers are not seated (activity_seats would
     stop the puppet following the partner's driving). Places come from lap, checkpoint, distance as in `sub_2125`; each
     partner gets theirs by message and phone text. Car/bike types 0-2 only; any layout mismatch leaves the race vanilla.
-    TLAD RoadRash is not handled (6 AI racers, different struct, combat).
+    TLAD's RoadRash has its own adapter (next).
+  - **TLAD bike races (`sync/activities/roadrash`, message 83):** the same method for `RoadRash` (started by `raceLauncher`;
+    8 racers: AI 0-5, the friend biker "buddy" 6, the player 7; array `l_U630`, 22-word elements from 631, race struct `l_U807`).
+    Partners that were near the host as the script started (up to 3) take AI slots 0-2 once the grid is built and the countdown
+    (`l_U920` 4..1) is still to come: each builds that slot's bike on its grid spot and holds it, the AI bike and rider are hidden
+    in the sky as stand-ins (re-pinned each frame, since GO unfreezes them), and when the partner's puppet sits on the host's
+    copy the slot's ped and car words are replaced by it. The script's checkpoint, lap, place and "first across the line wins"
+    code then runs on them. What the script does to such a slot (the natives we have hashes for) goes to the stand-in. Result
+    texts per partner as in the TBoGT races. Not covered (no hashes in the repo): `TASK_CAR_DRIVE_TO_COORD` lands on a
+    partner's rider (position is overwritten by the vehicle sync anyway), and the script's scripted bike melee
+    (`sub_65395`/`sub_68918`, on `GET_PLAYER_CHAR`, `KNOCK_PED_OFF_BIKE`) works for the host only. Analysis:
+    `docs/activities/tlad_races_gangwars.md`.
+  - **TLAD gang wars (`sync/activities/gangwars`):** `GangWarC` starts `GangWar1` / `GangWar2` for the host on a bike. Rivals,
+    backup, allies, blips and text already replicate (story_sync / entity_sync), and the win check (every rival dead) ignores who
+    killed them. The script's stage 2 (approach) only advances on the host's doing (`HAS_CHAR_BEEN_DAMAGED_BY_CHAR(.., l_U592)`,
+    proximity); a partner's damage reaches the host's copy only as a health loss, so the adapter moves the stage word (GW1 l_U666,
+    GW2 l_U663) from 2 to 3 when a rival lost health or died or a partner is within 15 m of one. No message. Rivals still
+    `TASK_COMBAT` the host only (no hash).
   - **Hook safety:** `native_hooks::install` skips any handler inside the protected region; no-op natives such as
     SET_PLAYER_INVISIBLE_TO_AI point at a shared engine stub (0x4016A0) that the engine calls everywhere, and
     hooking it crashed the game at startup.
