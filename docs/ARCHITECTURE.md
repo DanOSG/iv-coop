@@ -626,7 +626,9 @@ docs/
     far-seat sign/mirroring feels right, input latency (velocity commands are one frame + network old; the partner's
     view is the host's entity stream), the slam, the mouse divisor (fixed at the sensitivity midpoint), rematch/quit and
     the stand-in surviving cleanup.
-  - **Races (TBoGT `raceSP`):** partners race as themselves in their own car (`sync/activities/races.cpp`, message 79).
+  - **Races (TBoGT `raceSP`), removed in 0.11.0:** this adapter (`sync/activities/races.cpp`, message 79, now free) never
+    engaged: TBoGT's race circles only start the mixed race (type 7), handled by `triathlon` below. Its method lives on in
+    `roadrash`. What it did, for reference:
     When the script's grid is populated (stage word 874 = 0, sub-stage 875 = 5, racer array l_U1129 with 4 slots, player in
     slot 3) the first three partners near the start take the AI slots 0-2: each builds a car of that slot's model on its
     grid spot (held until the host's "go"), the slot's AI car and driver are hidden in the sky as stand-ins, and once
@@ -662,7 +664,7 @@ docs/
     `g_U2692` and the per-slot boats/cars are script and engine state, so partners are *extra racers beside the script's four*
     instead of taking AI slots. Up to three partners near the start when the grid is populated (stage 0, sub-stage 5) are
     entered; they skip the dive and join when the host lands (host racer's next checkpoint `_fU52` reaches 1): each partner's own
-    game builds a boat of the slot's model beside that slot's boat spot (the host sends model/position, as races.cpp does for
+    game builds a boat of the slot's model beside that slot's boat spot (the host sends model/position, as roadrash.cpp does for
     grid cars) and warps them in; on the first leg-3 checkpoint the car of the slot's model is built at the car spot. Their
     progress is the script's own checkpoint list (found in the statics by its first checkpoint, 20 m / z 40, in order, one
     skipped tolerated) read from the partner's puppet position; the host and AI racers come from the racer array (`_fU52`,

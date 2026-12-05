@@ -23,7 +23,7 @@
 
 // TLAD's biker street race (raceLauncher -> script RoadRash) with partners as racers: each takes one of the AI slots,
 // rides their own bike from that slot's grid spot, and gets their own place at the end. Analysis with line numbers:
-// docs/activities/tlad_races_gangwars.md. The same method as the TBoGT races adapter (activities/races.cpp), on
+// docs/activities/tlad_races_gangwars.md. The method of the removed TBoGT car-race adapter (it never engaged: TBoGT only runs the mixed race), on
 // RoadRash's own layout:
 //
 // The script builds the grid itself (6 AI bikes + riders in slots 0-5, the friend-biker "buddy" in slot 6, the player in

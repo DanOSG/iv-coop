@@ -38,7 +38,6 @@
 #include "sync/episode_sync.h"
 #include "sync/activities/activities.h"
 #include "sync/activities/darts.h"
-#include "sync/activities/races.h"
 #include "sync/activities/roadrash.h"
 #include "sync/activities/tbogt.h"
 #include "sync/activity_seats.h"
@@ -880,10 +879,9 @@ void tick() {
       af.hosting = bf.hosting && bf.in_session, af.my_id = bf.my_id;
       for (const auto& p : bf.players) af.players.push_back({p.id, p.name, p.ped});
       activities::tick(af);
-      if (af.hosting) activities::darts::host_send(session()), activities::races::host_send(session());
+      if (af.hosting) activities::darts::host_send(session());
       if (af.hosting) activities::roadrash::host_send(session());
       activities::darts::client_tick();
-      activities::races::client_tick(bf.my_id);
       activities::roadrash::client_tick(bf.my_id);
       if (af.hosting) activities::tbogt::host_send(session());
       activities::tbogt::client_tick(bf.my_id);
@@ -1158,7 +1156,7 @@ void tick() {
                          drunk_sync::is_msg(m.data) || bowling_sync::is_msg(m.data) ||
                          player_mirror::is_msg(m.data) || race_sync::is_msg(m.data) ||
                          activity_seats::is_msg(m.data) || activities::darts::is_msg(m.data) ||
-                         activities::races::is_msg(m.data) || activities::roadrash::is_msg(m.data) ||
+                         activities::roadrash::is_msg(m.data) ||
                          activities::tbogt::is_msg(m.data)))
         continue;
       if (melee_sync::is_msg(m.data)) {
@@ -1196,10 +1194,6 @@ void tick() {
       }
       if (activities::darts::is_msg(m.data)) {
         activities::darts::on_message(m);
-        continue;
-      }
-      if (activities::races::is_msg(m.data)) {
-        activities::races::on_message(m);
         continue;
       }
       if (activities::roadrash::is_msg(m.data)) {

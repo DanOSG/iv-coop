@@ -37,7 +37,7 @@ constexpr float kEnterMaxCarSpeed = 2.0f;     // m/s: "roughly still"; a faster 
 constexpr float kLeaveImmediateSpeed = 3.0f;  // m/s: above this, jump out (TASK_LEAVE_CAR_IMMEDIATELY)
 constexpr std::uint32_t kEnterTimeoutMs = 3000; // not in the seat by then: warp
 constexpr std::uint32_t kLeaveTimeoutMs = 2000; // still in the car by then: warp out
-// TASK_LEAVE_ANY_CAR(ped) and TASK_LEAVE_CAR_IMMEDIATELY(ped, car): hashes as used in activities/races.cpp.
+// TASK_LEAVE_ANY_CAR(ped) and TASK_LEAVE_CAR_IMMEDIATELY(ped, car): hashes as used in activities/roadrash.cpp.
 constexpr std::uint32_t kTaskLeaveAnyCar = 0x1114089D, kTaskLeaveCarImmediately = 0x7BFB484F;
 // TASK_ENTER_CAR_AS_DRIVER(ped, car, timeout_ms) and TASK_ENTER_CAR_AS_PASSENGER(ped, car, timeout_ms, seat): call shapes
 // from the decompiled scripts, hashes from FusionFix's natives.ixx. Set to 0 to go back to warping in.

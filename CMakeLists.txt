@@ -144,7 +144,6 @@ add_library(iv-coop SHARED
   src/sync/activities/golf.cpp
   src/sync/activities/tlad_games.cpp
   src/sync/activities/air_hockey.cpp
-  src/sync/activities/races.cpp
   src/sync/activities/roadrash.cpp
   src/sync/activities/gangwars.cpp
   src/sync/activities/fight_club.cpp

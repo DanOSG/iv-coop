@@ -25,7 +25,7 @@
 // tbogt_fights_drugwars_triathlon.md, section 3). So partners race *beside* the script's four, tracked here:
 //   - up to three partners near the start when the grid is populated (stage 0, sub-stage 5) are entered;
 //   - they skip the dive: when the host lands (the host's next checkpoint index reaches 1) each gets a boat of its slot's model
-//     at its slot's boat spot, built by the partner's own game (message 85, like races.cpp's grid cars), and sits in it;
+//     at its slot's boat spot, built by the partner's own game (message 85, like roadrash.cpp's grid bikes), and sits in it;
 //   - their progress is the script's own checkpoint list (found in the statics), a checkpoint counting within 20 m in order
 //     (one skipped checkpoint tolerated); on the first leg-3 checkpoint they get the car of their slot's model at the car spot;
 //   - the host and the AI racers' progress is read from the script's racer array; places = finish time, then checkpoint, then
@@ -165,7 +165,7 @@ bool fingerprint(std::string& why) {
   if (g_count < 10 || g_count > 50 || st(kRaceLaps) != 1) return why = "checkpoint/lap counts", false;
   const n::Ped me = host_ped();
   if (!me) return why = "no player", false;
-  // The racer element size isn't in the decompile; find it from the player slot (races.cpp does the same).
+  // The racer element size isn't in the decompile; find it from the player slot (roadrash.cpp does the same).
   int found = 0;
   for (int base0 : {1130, 1129})
     for (int stride = 19; stride <= 24; ++stride) {
@@ -428,7 +428,7 @@ void host_tick(const Frame& f) {
       }
       return;
     }
-    // Only the mixed race (type 7) is ours; races.cpp looks at the car races and says vanilla for this one.
+    // Only the mixed race (type 7): TBoGT's race circles start nothing else.
     if (st(kRaceType) != kMixedType) {
       g_mode = Mode::Vanilla;
       return;
