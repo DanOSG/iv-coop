@@ -48,9 +48,12 @@ class Puppet {
   void apply_settings(bool targetable, bool blip_visible, bool damageable);
 
   // Seats the puppet in `vehicle` (seat -1 = driver) if it isn't already there; while
-  // seated, don't call drive(). Returns true once seated.
+  // seated, don't call drive(). Returns true once seated. Near a (nearly) still car the puppet walks to it and
+  // climbs in, which takes a moment: keep calling every frame (false meanwhile); it warps in after a timeout, and
+  // at once for a far or moving car.
   bool sit_in(natives::Vehicle vehicle, std::int8_t seat);
-  // Takes the puppet out of any vehicle, onto `at`.
+  // Takes the puppet out of any vehicle, onto `at`: climbs out, and warps if that takes too long. Call every frame
+  // while in_vehicle() and the remote player isn't; in_vehicle() turns false once it's out (drive() waits till then).
   void leave_vehicle(const natives::Vector3& at);
   bool in_vehicle() const { return vehicle_ != 0; }
 
@@ -89,6 +92,8 @@ class Puppet {
 
   void drive_animated(const PlayerState& t, std::uint32_t now_ms);
   void snap_to(const PlayerState& t);
+  bool can_animate_enter(natives::Vehicle vehicle, std::int8_t seat) const;
+  void cancel_enter();
 
   std::string model_name_;
   bool animated_;
@@ -112,6 +117,12 @@ class Puppet {
   std::uint32_t snaps_ = 0;
   natives::Vehicle vehicle_ = 0;
   std::int8_t seat_ = -1;
+  // Entry / exit animations in progress (see sit_in / leave_vehicle).
+  natives::Vehicle enter_veh_ = 0;
+  std::int8_t enter_seat_ = -1;
+  std::uint32_t enter_since_ = 0;
+  bool leaving_ = false;
+  std::uint32_t leave_since_ = 0;
   bool anim_hold_ = false, anim_hold_ignores_motion_ = false;
   std::uint32_t anim_move_since_ = 0; // while held: when the target started moving (0 = standing)
 
