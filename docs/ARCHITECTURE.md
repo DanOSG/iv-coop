@@ -238,7 +238,12 @@ docs/
   ("wheel sync"), which fights the suspension so the car sinks. Kinematic mode remains behind
   `[Net] PhysicsFollow=0`.
   Follow-ups:
-  - enter/exit animations instead of warps.
+  - enter/exit animations instead of warps: ✅ exit (untested in game): `Puppet::leave_vehicle` uses
+    `TASK_LEAVE_ANY_CAR` (`TASK_LEAVE_CAR_IMMEDIATELY` above 3 m/s), holds `drive()` off meanwhile and warps out after
+    2 s. Entry is written (`Puppet::sit_in` walks to a car within 10 m moving under 2 m/s and uses
+    `TASK_ENTER_CAR_AS_DRIVER/PASSENGER`, warps after 3 s or for a fast / far car / taken seat) but stays on the warp
+    until the two enter-task hashes (`kTaskEnterCar*` in `puppet.cpp`, currently 0) are found. Regroup and activity
+    seating call their own warps and are unaffected.
   - deformation/damage sync.
   - seat reservation for script-tasked seats (with M6).
 - **M4:** networked entities with **script owner vs sim owner** and migration. ✅ Verified in-game with a bot:

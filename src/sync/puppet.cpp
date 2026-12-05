@@ -31,6 +31,20 @@ constexpr std::uint32_t kReissueMs = 300;
 constexpr float kTurnThresholdDeg = 15.0f;
 constexpr std::uint32_t kPartnerBlipColour = 2;
 
+// Car entry / exit animations. Warping is the fallback for everything that doesn't fit these limits.
+constexpr float kEnterRange = 10.0f;          // m: only walk to a car this close (else warp in)
+constexpr float kEnterMaxCarSpeed = 2.0f;     // m/s: "roughly still"; a faster car is warped into
+constexpr float kLeaveImmediateSpeed = 3.0f;  // m/s: above this, jump out (TASK_LEAVE_CAR_IMMEDIATELY)
+constexpr std::uint32_t kEnterTimeoutMs = 3000; // not in the seat by then: warp
+constexpr std::uint32_t kLeaveTimeoutMs = 2000; // still in the car by then: warp out
+// TASK_LEAVE_ANY_CAR(ped) and TASK_LEAVE_CAR_IMMEDIATELY(ped, car): hashes as used in activities/races.cpp.
+constexpr std::uint32_t kTaskLeaveAnyCar = 0x1114089D, kTaskLeaveCarImmediately = 0x7BFB484F;
+// TASK_ENTER_CAR_AS_DRIVER(ped, car, timeout_ms) and TASK_ENTER_CAR_AS_PASSENGER(ped, car, timeout_ms, seat): the
+// call shapes come from the decompiled scripts, but no hash for them exists anywhere in this repo, and hashes can't
+// be computed. While they are 0 the puppet is warped into the car as before; fill them in to turn the animation on.
+constexpr std::uint32_t kTaskEnterCarAsDriver = 0, kTaskEnterCarAsPassenger = 0;
+bool enter_tasks_known() { return kTaskEnterCarAsDriver != 0 && kTaskEnterCarAsPassenger != 0; }
+
 float angle_diff(float a, float b) { return std::fabs(std::fmod(a - b + 540.0f, 360.0f) - 180.0f); }
 
 n::MoveState faster(n::MoveState m) {
@@ -41,7 +55,7 @@ n::MoveState faster(n::MoveState m) {
 
 void Puppet::adopt(n::Ped ped) {
   ped_ = ped, adopted_ = true, animated_ = true, is_player_ped_ = false;
-  dead_ = false, weapon_ = 0, have_shots_ = false, vehicle_ = 0, seat_ = -1;
+  dead_ = false, weapon_ = 0, have_shots_ = false, vehicle_ = 0, seat_ = -1, enter_veh_ = 0, leaving_ = false;
   action_ = Action::None, mirroring_ragdoll_ = false;
   n::SetBlockingOfNonTemporaryEvents(ped_, true);
   n::SetCharKeepTask(ped_, true);
@@ -200,6 +214,8 @@ void Puppet::unlock_ragdoll() {
 
 void Puppet::drive(const PlayerState& t, std::uint32_t now_ms) {
   if (!ped_) return;
+  if (leaving_) return; // climbing out of the car: movement tasks would cancel it (leave_vehicle finishes it)
+  cancel_enter();
   if (settle_until_ms_ && static_cast<std::int32_t>(GetTickCount() - settle_until_ms_) < 0) {
     phase_ = "settling slot";
     return;
@@ -308,12 +324,36 @@ void Puppet::drive_animated(const PlayerState& t, std::uint32_t now_ms) {
 
 bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat) {
   if (!ped_ || !vehicle) return false;
-  if (vehicle_ == vehicle && seat_ == seat && n::IsCharInCar(ped_, vehicle)) return true;
+  if (vehicle_ == vehicle && seat_ == seat && n::IsCharInCar(ped_, vehicle) && !leaving_) return true;
+  leaving_ = false; // the owner is in a car again: forget a half-done exit
   if (!animated_) {
     // Frozen puppets can't be seated; thaw first.
     n::FreezeCharPosition(ped_, false);
     n::SetCharCollision(ped_, true);
   }
+  const std::uint32_t now = n::GetGameTimer();
+  if (enter_veh_ == vehicle && enter_seat_ == seat) {
+    if (!n::IsCharInCar(ped_, vehicle)) {
+      // Still walking to the door / climbing in. Give up on a car that sped off, or on the timeout.
+      if (now - enter_since_ < kEnterTimeoutMs && n::DoesVehicleExist(vehicle) &&
+          n::GetCarSpeed(vehicle) < kEnterMaxCarSpeed) {
+        phase_ = "entering";
+        return false;
+      }
+      log::info("Puppet enter car timed out (seat {}); warping in", seat);
+    }
+  } else if (can_animate_enter(vehicle, seat)) {
+    n::ClearCharTasks(ped_);
+    if (seat == n::kDriverSeat)
+      n::invoke(kTaskEnterCarAsDriver, ped_, vehicle, 3000);
+    else
+      n::invoke(kTaskEnterCarAsPassenger, ped_, vehicle, 3000, static_cast<std::uint32_t>(seat));
+    enter_veh_ = vehicle, enter_seat_ = seat, enter_since_ = now;
+    action_ = Action::None;
+    phase_ = "entering";
+    return false;
+  }
+  enter_veh_ = 0;
   n::ClearCharTasks(ped_);
   if (seat == n::kDriverSeat)
     n::WarpCharIntoCar(ped_, vehicle);
@@ -330,9 +370,47 @@ bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat) {
   return ok;
 }
 
+bool Puppet::can_animate_enter(n::Vehicle vehicle, std::int8_t seat) const {
+  if (!enter_tasks_known() || !animated_ || vehicle_ || !n::DoesVehicleExist(vehicle)) return false;
+  if (n::GetCarSpeed(vehicle) >= kEnterMaxCarSpeed) return false;
+  // A taken seat takes the warp path, which reports "seat taken" as before.
+  if (seat == n::kDriverSeat ? n::GetDriverOfCar(vehicle) != 0 : !n::IsCarPassengerSeatFree(vehicle, seat)) return false;
+  const n::Vector3 a = n::GetCharCoordinates(ped_), b = n::GetCarCoordinates(vehicle);
+  return std::hypot(a.x - b.x, a.y - b.y) < kEnterRange && std::fabs(a.z - b.z) < 3.0f;
+}
+
+void Puppet::cancel_enter() {
+  if (!enter_veh_) return;
+  enter_veh_ = 0;
+  if (ped_ && !vehicle_) n::ClearCharTasks(ped_); // the owner didn't get in after all
+}
+
+// Called every frame by the owner of this puppet while the remote player is out of the car: the first call starts
+// the exit, later calls wait for it (drive() holds off meanwhile) and warp out if it takes too long.
 void Puppet::leave_vehicle(const n::Vector3& at) {
   if (!ped_ || !vehicle_) return;
-  n::WarpCharFromCarToCoord(ped_, at);
+  const std::uint32_t now = n::GetGameTimer();
+  const bool exists = n::DoesVehicleExist(vehicle_);
+  if (!n::IsCharInAnyCar(ped_)) {
+    leaving_ = false; // out (or the car is gone)
+  } else if (animated_ && exists) {
+    if (!leaving_) {
+      leaving_ = true, leave_since_ = now;
+      n::ClearCharTasks(ped_);
+      if (n::GetCarSpeed(vehicle_) > kLeaveImmediateSpeed)
+        n::invoke(kTaskLeaveCarImmediately, ped_, vehicle_);
+      else
+        n::invoke(kTaskLeaveAnyCar, ped_);
+      phase_ = "leaving car";
+      return;
+    }
+    if (now - leave_since_ < kLeaveTimeoutMs) return;
+    log::info("Puppet leave car timed out; warping out");
+    n::WarpCharFromCarToCoord(ped_, at);
+  } else {
+    n::WarpCharFromCarToCoord(ped_, at);
+  }
+  leaving_ = false;
   vehicle_ = 0, seat_ = -1;
   action_ = Action::None;
   if (!animated_) {
@@ -489,14 +567,14 @@ void Puppet::show_health(std::uint32_t health) {
 
 void Puppet::despawn() {
   if (adopted_) { // not ours to delete
-    ped_ = 0, vehicle_ = 0, action_ = Action::None, dead_ = false;
+    ped_ = 0, vehicle_ = 0, enter_veh_ = 0, leaving_ = false, action_ = Action::None, dead_ = false;
     return;
   }
   if (blip_) n::RemoveBlip(blip_), blip_ = 0;
   if (player_slots::owns(ped_)) player_slots::release(ped_);
   else if (ped_ && n::DoesCharExist(ped_)) n::DeleteChar(ped_);
   ped_ = 0;
-  vehicle_ = 0;
+  vehicle_ = 0, enter_veh_ = 0, leaving_ = false;
   targetable_ = blip_visible_ = true, settings_applied_ = false;
   action_ = Action::None;
   dead_ = false;
