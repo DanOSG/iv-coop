@@ -268,12 +268,15 @@ docs/
     ragdolled.
   - Death and respawn follow the owner, and entities die on the owner's signal.
   Follow-ups:
-  - armour isn't drained by remote hits (no set-armour native found yet);
-  - melee/punch damage reads low against the 2000 HP buffer (2–3 per punch), so check whether damage scales with
-    max health;
+  - ✅ armour: remote gunfire and blasts use up armour first, via a negative `ADD_ARMOUR_TO_CHAR` (there's no
+    set-armour native; the self-test's "armour" step checks it subtracts). Melee and fire go to health.
+  - ✅ melee between players is `sync/melee_sync`: the game's own per-strike damage from `action_table.csv` x2,
+    decided by contact of the striking bones (the old 2000 HP buffer note applied to entity copies);
   - wanted level: free roam is per player already (each game runs its own police), and shared mission wanted
     comes with M6;
-  - remote players' vehicles can't be damaged yet (stand-ins are damage-proof).
+  - ✅ remote players' vehicles take hits (0.9.3): stand-ins are damageable, and each machine reports its own
+    player's hits (burst tyres, smashed windows, gunfire health loss) to the owner as message 81
+    (`VehicleSync::detect_hits`).
 - **M5b:** ambient world sync: **city pedestrians and traffic** near more than one player become networked
   entities (sim owner = nearest player), so everyone sees the same people and cars, including the same ped
   getting hit, fleeing or fighting. Ambient entities near only one player stay local (cheap). Builds on M4's
@@ -283,7 +286,9 @@ docs/
     - Host: every 0.7 s, per partner within 130 m, samples the overlap zone with
       `GET_RANDOM_CHAR_IN_AREA_OFFSET_NO_SAVE` / `GET_RANDOM_CAR_IN_SPHERE_NO_SAVE` and registers ordinary city
       peds and driven cars within 60 m of the host and a partner (not missions, players, in-car peds, parked
-      cars, or already-networked ones). Caps 16 peds (drivers included) and 12 cars, 3 new per scan. A car's
+      cars, or already-networked ones). Caps: the host's Ambient sync level (0.10.0), Low/Mid/High/Max = 8/12/20/32
+      cars and 4 more peds (drivers included), 3 new per scan. Copies get the ped's real outfit from `ped_looks`
+      like any networked ped. A car's
       driver is registered with it and always follows the car's sim owner (`evaluate_ownership`). Entities
       are released (`EntitySync::host_release`: clients delete copies, the host copy wakes up, then
       `MARK_*_AS_NO_LONGER_NEEDED`) when fewer than two players are within 90 m or the entity vanished.
@@ -293,8 +298,7 @@ docs/
       and off-screen unowned peds/cars in the overlap zone are deleted (3 per scan; never mission entities,
       networked copies or player-occupied cars). Density is restored when apart, off, or the session ends.
     - A migrated ambient driver resumes with `TASK_CAR_DRIVE_WANDER`, a ped on foot with `TASK_WANDER_STANDARD`.
-    - Left: verify in game (the area native's extents, density effect); copies lack the ambient ped's
-      outfit variation; ambient AI on followers is a placeholder (no flee/fight task forwarding); parked cars
+    - Left: verify in game (the area native's extents, density effect); ambient AI on followers is a placeholder (no flee/fight task forwarding); parked cars
       and passengers are not shared; thinning only deletes off-screen duplicates so a few doubles remain in
       sight; no streaming radius per client (copies spawn on every machine).
 - **M6:** story layer: client script suppression, progression-state sync on join, and replication of blips, HUD,
@@ -311,7 +315,10 @@ docs/
     passenger follows the driver's station (sync/radio_sync, game/radio; docs/research-radio.md sections 8-10);
     joiner wallets per host campaign (sync/wallet; first visit $1000); lethal hits on missions held at the downed
     level by hooking the player's health setters (sync/downed).
-  - Left: task forwarding for mission entities, objects, blips on non-networked entities, the free-cutscene
+  - Blips on peds and cars a mission took over rather than created (0.10.x): the blipped entity is networked
+    there and then (pinned to the host, never a player's ped or a car a player drives); `ADD_BLIP_FOR_OBJECT` is
+    captured too, but objects keep their blip only if already networked (no object model getter).
+  - Left: task forwarding for mission entities, objects, the free-cutscene
     option, fire not visible on player-ped partners (START_CHAR_FIRE on an extra player
     ped: the ragdoll mirrors but no flames show; cosmetic), molotov/fire damage between players, matching the host's outfit in cutscenes.
 - **M7:** cutscenes and scripted cameras, mission teleport/"join host".
