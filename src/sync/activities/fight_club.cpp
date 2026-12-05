@@ -60,6 +60,7 @@ struct Member {
   bool host = false;
   std::string name;
   bool out = false; // knocked out / left this go-round
+  DWORD missing_since = 0; // their puppet went missing (a respawn takes a moment): out after 1.5 s
 };
 
 std::int32_t* g_st = nullptr;
@@ -227,7 +228,14 @@ void tick_tracking(const Frame& f) {
     Member& m = g_members[k];
     if (m.host || m.out) continue;
     const Player* p = player_of(m.id);
-    if (!p || !p->ped) m.out = true;
+    if (p && p->ped) {
+      m.missing_since = 0;
+    } else if (!p) {
+      m.out = true; // left the session
+    } else {
+      if (!m.missing_since) m.missing_since = GetTickCount();
+      if (GetTickCount() - m.missing_since > 1500) m.out = true;
+    }
   }
   // Fight over: the turn passes on (the last human's turn goes round to the host again).
   if (g_prev_fight == 2 && fight != 2) {
@@ -310,6 +318,10 @@ void host_tick(const Frame& f) {
     return;
   }
   tick_tracking(f);
+}
+
+void session_end() {
+  if (g_tracking || g_active_ped) end_tracking("the session ended");
 }
 
 } // namespace ivc::activities::fight_club

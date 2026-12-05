@@ -82,6 +82,7 @@ constexpr Def kDefs[] = {
 
 struct Entrant {
   std::uint8_t id = 0;
+  DWORD missing_since = 0; // their puppet went missing (a respawn takes a moment): gone after 1.5 s
   std::string name;
   int slot = 0;
   int vehicle_leg = 0; // 0 none yet, 2 boat given, 3 car given
@@ -367,10 +368,14 @@ void race_tick(const Frame& f) {
     if (!e.joined || e.finished || e.gone) continue;
     const Player* p = player_of(e.id);
     if (!p || !p->ped || !n::DoesCharExist(p->ped)) {
-      e.gone = true;
-      log::info("Triathlon: {} left the race", e.name);
+      if (!e.missing_since) e.missing_since = GetTickCount();
+      if (!p || GetTickCount() - e.missing_since > 1500) {
+        e.gone = true;
+        log::info("Triathlon: {} left the race", e.name);
+      }
       continue;
     }
+    e.missing_since = 0;
     const n::Vector3 me = n::GetCharCoordinates(p->ped);
     const auto reached = [&](int i) {
       const n::Vector3 c = cp(i);
@@ -560,6 +565,11 @@ void on_message(const net::GameMessage& m) {
     default:
       break;
   }
+}
+
+void session_end() {
+  if (g_mode != Mode::Idle) log::info("Triathlon: the session ended mid-race; letting go");
+  end_run(false);
 }
 
 } // namespace ivc::activities::triathlon

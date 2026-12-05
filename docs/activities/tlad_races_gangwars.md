@@ -82,7 +82,8 @@ players, and its natives (`KNOCK_PED_OFF_BIKE`, `TASK_PLAY_ANIM`, `IS_CHAR_ON_AN
   the host a phone text; a race that ended early sends kind 3.
 
 ### Left
-- `TASK_CAR_DRIVE_TO_COORD` (the AI's drive order; :9262, :9329, :9333) and `GET_SCRIPT_TASK_STATUS` are not hooked (no hash): the
+- `TASK_CAR_DRIVE_TO_COORD` (the AI's drive order; :9262, :9329, :9333) is redirected to the stand-in (0x69715285, from
+  FusionFix's natives.ixx); `GET_SCRIPT_TASK_STATUS` is not hooked: the
   order lands on a partner's rider. The vehicle sync overwrites the bike's position every frame, so it should only show as steering
   / wheel noise on the host's copy [verify]. Add the hash row to `kRedirects` to close it.
 - `KNOCK_PED_OFF_BIKE` / `TASK_ENTER_CAR_AS_DRIVER` likewise: a host punch that hits a partner's puppet knocks it off the host's
@@ -163,5 +164,5 @@ TASK_CAR_DRIVE_WANDER, TASK_PERFORM_SEQUENCE, TASK_LEAVE_ANY_CAR, TASK_LEAVE_CAR
 WARP_CHAR_FROM_CAR_TO_COORD, SET_CHAR_COORDINATES, SET_CHAR_HEADING, APPLY_FORCE_TO_CAR, APPLY_FORCE_TO_PED (coverage_natives.inc),
 SET_DRIVE_TASK_CRUISE_SPEED, DELETE_CHAR / CAR, MARK_*_AS_NO_LONGER_NEEDED, REMOVE_CHAR_ELEGANTLY, SET_CAR_HEADING,
 SET_CAR_ON_GROUND_PROPERLY, FREEZE_CAR_POSITION, SET_CAR_FORWARD_SPEED, GET_CHAR_HEALTH, GET_CAR_HEALTH, IS_CHAR_DEAD.
-Not in the repo: TASK_CAR_DRIVE_TO_COORD, GET_SCRIPT_TASK_STATUS, KNOCK_PED_OFF_BIKE, TASK_ENTER_CAR_AS_DRIVER, TASK_COMBAT,
+Not in the repo when this was written (most are in FusionFix's natives.ixx now): GET_SCRIPT_TASK_STATUS, KNOCK_PED_OFF_BIKE, TASK_ENTER_CAR_AS_DRIVER, TASK_COMBAT,
 TASK_PLAY_ANIM, SET_CAR_COORDINATES, SET_CHAR_PROOFS, SET_CAR_PROOFS, IS_CHAR_ON_ANY_BIKE.

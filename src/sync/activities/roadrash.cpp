@@ -94,6 +94,7 @@ struct Rank {
 
 struct Racer { // a partner in an AI slot
   std::uint8_t id = 0;
+  DWORD missing_since = 0; // their puppet or bike went missing (a respawn takes a moment): dropped after kMissingMs
   std::string name;
   int slot = 0;
   n::Ped stand_ped = 0;
@@ -370,6 +371,8 @@ void send_results(const Frame& f, bool finished) {
   }
 }
 
+constexpr DWORD kMissingMs = 1500;
+
 void end_race(const Frame& f, bool statics_gone) {
   if (g_mode == Mode::Racing && statics_gone) {
     bool finished = false;
@@ -379,8 +382,7 @@ void end_race(const Frame& f, bool statics_gone) {
     }
     if (finished) send_results(f, true);
     else
-      for (const Racer& r : g_racers)
-        if (r.swapped) queue(msg(3, r.id));
+      for (const Racer& r : g_racers) queue(msg(3, r.id)); // every racer, matched or not: none stays held on the grid
   }
   // Leftover stand-ins (the script's cleanup was aimed at them; anything it missed goes now).
   for (Racer& r : g_racers) {
@@ -469,9 +471,11 @@ void race_tick(const Frame& f) {
       continue;
     }
     if (!puppet || !n::DoesCharExist(puppet) || !n::DoesVehicleExist(r.car)) {
-      release_slot(r, "partner or their bike gone");
+      if (!r.missing_since) r.missing_since = GetTickCount();
+      if (GetTickCount() - r.missing_since > kMissingMs) release_slot(r, "partner or their bike gone");
       continue;
     }
+    r.missing_since = 0;
     r.puppet = puppet; // the puppet handle can change if it was respawned; the word follows
     if (field(r.slot, kFPed) != puppet) field(r.slot, kFPed) = puppet;
     keep_hidden(r);
@@ -625,6 +629,11 @@ void on_message(const net::GameMessage& m) {
     default:
       break;
   }
+}
+
+void session_end() {
+  if (g_mode != Mode::Idle) log::info("RoadRash: the session ended mid-race; letting go");
+  end_race(Frame{}, false);
 }
 
 } // namespace ivc::activities::roadrash

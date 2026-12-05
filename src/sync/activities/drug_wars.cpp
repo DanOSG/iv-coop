@@ -78,7 +78,8 @@ bool readable_range(const void* p, std::size_t bytes) {
   return true;
 }
 
-bool ours(const Call& c) { return !g_running.empty() && _strnicmp(c.script.c_str(), "drugwars", 8) == 0; }
+// Only the war that is running, not the rest of the family (drugwarscontrol's own start circles, drugwarscreen).
+bool ours(const Call& c) { return !g_running.empty() && _stricmp(c.script.c_str(), g_running.c_str()) == 0; }
 
 bool ped_ok(n::Ped p) { return p && n::DoesCharExist(p); }
 
@@ -238,6 +239,10 @@ void host_tick(const Frame& f) {
     g.announced = true;
     announce(std::format("Drug war failed. Kills: {}.", tally()));
   }
+}
+
+void session_end() {
+  if (!g_running.empty()) finish("the session ended");
 }
 
 } // namespace ivc::activities::drug_wars

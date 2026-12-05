@@ -26,6 +26,7 @@ std::uint8_t g_my_id = 0;
 std::uint8_t g_client_id = 0;
 
 struct Move {
+  DWORD at_ms = GetTickCount(); // queued moves older than 5 s are dropped (the host's turn logic has moved on)
   bool have_pos = false, have_heading = false;
   n::Vector3 at{};
   float heading = 0;
@@ -132,6 +133,7 @@ void client_tick(std::uint8_t my_id_) {
     return;
   }
   const n::Ped me = host_ped();
+  std::erase_if(g_moves, [](const Move& mv) { return GetTickCount() - mv.at_ms > 5000; });
   if (!me) return;
   for (const Move& mv : g_moves) {
     if (mv.have_pos) {

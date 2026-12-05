@@ -1,5 +1,7 @@
 #include "sync/activities/activities.h"
 
+#include <utility>
+
 #include <cmath>
 
 // Each adapter: namespace ivc::activities::<name> { void register_hooks(); void host_tick(const Frame&); }
@@ -16,6 +18,14 @@ namespace ivc::activities {
 IVC_ACTIVITIES(IVC_DECLARE)
 #undef IVC_DECLARE
 
+// Adapters that hold state across frames (redirects, stand-ins, a substituted "player", partners mid-race) and must
+// drop it when the host stops hosting mid-activity; the others need nothing.
+#define IVC_SESSION_END(X) X(roadrash) X(fight_club) X(drug_wars) X(triathlon)
+#define IVC_DECLARE_END(name) namespace name { void session_end(); }
+IVC_SESSION_END(IVC_DECLARE_END)
+#undef IVC_DECLARE_END
+bool g_was_hosting = false;
+
 void register_hooks() {
 #define IVC_REGISTER(name) name::register_hooks();
   IVC_ACTIVITIES(IVC_REGISTER)
@@ -23,7 +33,15 @@ void register_hooks() {
 }
 
 void tick(const Frame& f) {
-  if (!f.hosting) return;
+  if (!f.hosting) {
+    if (std::exchange(g_was_hosting, false)) {
+#define IVC_END(name) name::session_end();
+      IVC_SESSION_END(IVC_END)
+#undef IVC_END
+    }
+    return;
+  }
+  g_was_hosting = true;
 #define IVC_TICK(name) name::host_tick(f);
   IVC_ACTIVITIES(IVC_TICK)
 #undef IVC_TICK
