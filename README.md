@@ -114,6 +114,13 @@ place, and the backups it made stay in your game folder in case you want to rest
 - The Episodes' own minigames and some HUD meters aren't fully shared yet.
 - The radio can hiccup briefly when a song changes.
 
+## Licence
+
+iv-coop is released under the [MIT licence](LICENSE): you're free to use, change and share it, as long as the
+licence and copyright notice come along. The Cinzel font in `src/render/assets` is under the SIL Open Font Licence
+([OFL.txt](src/render/assets/OFL.txt)), and the libraries fetched at build time (MinHook, Dear ImGui, ENet) keep
+their own licences.
+
 ## Disclaimer
 
 This is an unofficial fan project. It is **not affiliated with, endorsed by or sponsored by Rockstar Games or
