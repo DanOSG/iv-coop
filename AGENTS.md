@@ -30,6 +30,13 @@ help. These are the working rules. Read [README.md](README.md) (build and Testin
 4. Update [CHANGELOG.md](CHANGELOG.md) under the next version, in plain words for players. Engine detail belongs in
    comments and `docs/ARCHITECTURE.md`.
 
+## Releasing
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`), never uploaded from a PC: bump the version in
+`CMakeLists.txt`, update the changelog, push, then push a tag `vX.Y.Z` matching it. The workflow builds the installer,
+a plain-files zip and `SHA256SUMS.txt` from that tag, records build provenance, and leaves a draft release for the
+maintainer to write notes on and publish. Don't upload binaries by hand.
+
 ## Debugging a crash
 
 - The mod logs `EXCEPTION 0x...` with registers and a stack of static VAs to `plugins/iv-coop.log`. Players attach

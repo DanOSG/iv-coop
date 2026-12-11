@@ -29,6 +29,10 @@ pull requests are welcome.
 ## Install
 
 1. Download `iv-coop-setup-<version>.exe` from the [releases page](https://github.com/DanOSG/iv-coop/releases) and run it.
+   Releases are built by GitHub from the tagged source; you can check a download came from this repo with
+   `gh attestation verify <file> --repo DanOSG/iv-coop`, or compare it with `SHA256SUMS.txt`. Some antivirus engines
+   flag the installer by heuristics (it's new, unsigned, and downloads the FusionFix pack); the release also has the
+   plain mod files as a zip if you'd rather install by hand.
 2. The installer finds your game automatically and checks it is the supported version.
 3. If you don't have **TJGM's FusionFix pack** yet, the installer downloads it from its official mirror and installs
    it (anything it replaces is backed up first). The mod needs it to run.
