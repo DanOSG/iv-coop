@@ -30,9 +30,7 @@ pull requests are welcome.
 
 1. Download `iv-coop-setup-<version>.exe` from the [releases page](https://github.com/DanOSG/iv-coop/releases) and run it.
    Releases are built by GitHub from the tagged source; you can check a download came from this repo with
-   `gh attestation verify <file> --repo DanOSG/iv-coop`, or compare it with `SHA256SUMS.txt`. Some antivirus engines
-   flag the installer by heuristics (it's new, unsigned, and downloads the FusionFix pack); the release also has the
-   plain mod files as a zip if you'd rather install by hand.
+   `gh attestation verify <file> --repo DanOSG/iv-coop`, or compare it with `SHA256SUMS.txt`.
 2. The installer finds your game automatically and checks it is the supported version.
 3. If you don't have **TJGM's FusionFix pack** yet, the installer downloads it from its official mirror and installs
    it (anything it replaces is backed up first). The mod needs it to run.
@@ -41,6 +39,25 @@ pull requests are welcome.
 5. Click install, then start the game normally from Steam.
 
 Everyone in the group should install the same version.
+
+### Antivirus warnings
+
+Windows Defender and some other antivirus engines may flag or delete the installer (for example as
+`Trojan:Win32/Wacatac.B!ml` or `Yomal!rfn`). This is a false positive: every detection is a machine-learning guess, not
+a known piece of malware. The installer is new, not yet code-signed, carries the mod's DLL inside it, and downloads the
+FusionFix pack, and that combination looks suspicious to those engines. The installer's full source is in
+[`tools/installer`](tools/installer).
+
+I'm working on getting releases code-signed as soon as I can, which should stop this. Until then:
+
+- Only download from this repo's [Releases page](https://github.com/DanOSG/iv-coop/releases). Never run a "fix" or
+  download link someone posts in an issue or comment.
+- Check the file: compare its SHA-256 with `SHA256SUMS.txt` on the release, or run
+  `gh attestation verify <file> --repo DanOSG/iv-coop`.
+- Or skip the installer: from 0.11.1 on, each release also has the plain mod files as a zip (copy
+  `plugins/iv-coop.asi` into your game's `GTAIV/plugins` folder, with the FusionFix pack installed).
+- If Defender already removed it, you can restore it from Windows Security > Protection history once you've checked
+  the hash.
 
 **About the mod pack:** I chose TJGM's pack because it gives the game a good, stable base to build on. It's the only
 setup the mod is tested with: other mods haven't been tested and may not work alongside it. I'm not affiliated with
