@@ -1,0 +1,73 @@
+# Release builds come from GitHub, not a developer's PC: pushing a version tag (v1.2.3) builds the installer and a
+# plain-files zip from exactly that tagged source, records build provenance (anyone can check a download with
+# `gh attestation verify <file> --repo DanOSG/iv-coop`), and uploads them to a draft release. The maintainer writes
+# the notes and publishes it. Run it by hand (Actions > release > Run workflow) to get the files as an artifact
+# without touching any release.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write     # the draft release
+  id-token: write     # provenance signing
+  attestations: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (Win32, no deploy)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A Win32 -DIVCOOP_DEPLOY=OFF
+      - name: Build the mod and the installer (Release)
+        run: cmake --build build --config Release --target iv-coop-setup
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path CMakeLists.txt -Pattern 'project\(iv-coop VERSION ([0-9.]+)').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME doesn't match the version in CMakeLists.txt ($version)"
+          }
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item build/Release/iv-coop-setup.exe "out/iv-coop-setup-$version.exe"
+          # Plain files, for anyone who'd rather not run an installer: the mod goes in GTAIV/plugins next to FusionFix.
+          New-Item -ItemType Directory pkg/plugins -Force | Out-Null
+          Copy-Item build/Release/iv-coop.asi pkg/plugins/
+          Copy-Item README.md, LICENSE, CHANGELOG.md pkg/
+          Set-Content pkg/INSTALL.txt -Encoding utf8 @(
+            "iv-coop $version - manual install",
+            "",
+            "1. GTA IV: The Complete Edition 1.2.0.59 on Steam, with TJGM's FusionFix pack installed (it provides the ASI loader).",
+            "2. Copy plugins\iv-coop.asi into your game's GTAIV\plugins folder.",
+            "3. Start the game from Steam. The mod writes plugins\iv-coop.ini on first run.",
+            "",
+            "The installer does the same, and also fetches the FusionFix pack from its official mirror if it's missing.")
+          Compress-Archive -Path pkg/* -DestinationPath "out/iv-coop-$version-files.zip"
+          Get-FileHash out/* -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content out/SHA256SUMS.txt -Encoding ascii
+          Get-Content out/SHA256SUMS.txt
+      - name: Record build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'out/*.exe, out/*.zip'
+      - name: Keep the files (manual runs)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: iv-coop-release
+          path: out/
+      - name: Upload to a draft release (tags)
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --draft --title "$tag beta" --notes "Built by GitHub Actions from $tag. Notes to follow."
+          }
+          gh release upload $tag (Get-ChildItem out).FullName --clobber
