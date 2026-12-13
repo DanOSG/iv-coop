@@ -42,7 +42,11 @@ constexpr std::uint32_t kTaskLeaveAnyCar = 0x1114089D, kTaskLeaveCarImmediately 
 // TASK_ENTER_CAR_AS_DRIVER(ped, car, timeout_ms) and TASK_ENTER_CAR_AS_PASSENGER(ped, car, timeout_ms, seat): call shapes
 // from the decompiled scripts, hashes from FusionFix's natives.ixx. Set to 0 to go back to warping in.
 constexpr std::uint32_t kTaskEnterCarAsDriver = 0x5BF03315, kTaskEnterCarAsPassenger = 0x0A2C70AF;
-bool enter_tasks_known() { return kTaskEnterCarAsDriver != 0 && kTaskEnterCarAsPassenger != 0; }
+// Off: a puppet only learns its player is in a car once they're seated, so its climb-in always started late and the
+// car usually drove off first (77 timeouts in one tester's 14 minutes, issue #11). Warping in is what players expect;
+// the climb-out (leave_vehicle) stays, since the car is stopping then.
+constexpr bool kAnimateEntry = false;
+bool enter_tasks_known() { return kAnimateEntry && kTaskEnterCarAsDriver != 0 && kTaskEnterCarAsPassenger != 0; }
 
 float angle_diff(float a, float b) { return std::fabs(std::fmod(a - b + 540.0f, 360.0f) - 180.0f); }
 

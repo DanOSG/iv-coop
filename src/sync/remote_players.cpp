@@ -22,6 +22,7 @@
 #include "core/log_export.h"
 #include "game/episode.h"
 #include "game/model_swap.h"
+#include "game/player_slots.h"
 #include "game/phone.h"
 #include "net/steam.h"
 #include "net/steam_relay.h"
@@ -142,8 +143,10 @@ void hide_own_blips(n::Ped me) {
       const n::Ped ped = n::GetBlipInfoIdPedIndex(b);
       log::debug("Client mode: own blip {} sprite {} type {} display {} ped {}", b, sprite, type, display, ped);
       // Radar furniture and our own things stay: the player arrow (sprite 6), the north
-      // marker (7) and our waypoint (8). The arrow is a coord blip, not one on our ped.
+      // marker (7) and our waypoint (8). The arrow is a coord blip, not one on our ped. So do the other players'
+      // blips: their puppets spawn first, and hiding the host's blip left joiners unable to find them (issue #11).
       if (ped == me || sprite == kSpritePlayer || sprite == kSpriteNorth || sprite == kSpriteWaypoint) continue;
+      if (ped && player_slots::owns(ped)) continue;
       g_hidden_blips.push_back({b, display});
     }
   }

@@ -163,10 +163,16 @@ struct Session::Impl {
   std::uint32_t rec_start_ms = 0;
   std::uint32_t rec_count = 0;
 
-  void push_game(std::uint8_t from, std::span<const std::uint8_t> data) {
+  // While the game thread is stalled (Alt-Tab, loading) messages pile up here. Past the cap the oldest *unreliable*
+  // one goes: a newer state update replaces it anyway. Reliable ones (story ops, entity creates) are kept, since
+  // losing one leaves that player out of sync for the rest of the session; only a runaway queue drops them.
+  void push_game(std::uint8_t from, std::span<const std::uint8_t> data, bool reliable) {
     std::lock_guard lock(m);
-    in_game.push_back({from, {data.begin(), data.end()}, steady_ms()});
-    if (in_game.size() > 2048) in_game.pop_front(), ++dropped_in; // game thread stalled; oldest lost
+    in_game.push_back({from, {data.begin(), data.end()}, steady_ms(), reliable});
+    if (in_game.size() <= 2048) return;
+    const auto stale = std::find_if(in_game.begin(), in_game.end(), [](const GameMessage& g) { return !g.reliable; });
+    if (stale != in_game.end()) in_game.erase(stale), ++dropped_in;
+    else if (in_game.size() > 32768) in_game.pop_front(), ++dropped_in;
   }
 
   void log(int level, const std::string& text) {
@@ -434,8 +440,8 @@ struct Session::Impl {
         if (other.greeted && other.peer != ev.peer) tx(other.peer, other.id, kChanState, data, false);
     } else if (static_cast<std::uint8_t>(type) >= kFirstGameMsg && c->greeted && data.size() >= 2) {
       restamp_state(data, c->id);
-      push_game(c->id, data);
       const bool reliable = (ev.packet->flags & ENET_PACKET_FLAG_RELIABLE) != 0;
+      push_game(c->id, data, reliable);
       for (auto& other : clients)
         if (other.greeted && other.peer != ev.peer)
           tx(other.peer, other.id, reliable ? kChanControl : kChanState, data, reliable);
@@ -519,7 +525,8 @@ struct Session::Impl {
       if (ev.packet->dataLength > 1 && ev.packet->data[1] != st.my_id) accept_state(type, r, ev.packet->data[1]);
     } else if (static_cast<std::uint8_t>(type) >= kFirstGameMsg && ev.packet->dataLength >= 2 &&
                ev.packet->data[1] != st.my_id) {
-      push_game(ev.packet->data[1], std::span<const std::uint8_t>(ev.packet->data, ev.packet->dataLength));
+      push_game(ev.packet->data[1], std::span<const std::uint8_t>(ev.packet->data, ev.packet->dataLength),
+                (ev.packet->flags & ENET_PACKET_FLAG_RELIABLE) != 0);
     }
   }
 
