@@ -42,10 +42,10 @@ constexpr std::uint32_t kTaskLeaveAnyCar = 0x1114089D, kTaskLeaveCarImmediately 
 // TASK_ENTER_CAR_AS_DRIVER(ped, car, timeout_ms) and TASK_ENTER_CAR_AS_PASSENGER(ped, car, timeout_ms, seat): call shapes
 // from the decompiled scripts, hashes from FusionFix's natives.ixx. Set to 0 to go back to warping in.
 constexpr std::uint32_t kTaskEnterCarAsDriver = 0x5BF03315, kTaskEnterCarAsPassenger = 0x0A2C70AF;
-// Off: a puppet only learns its player is in a car once they're seated, so its climb-in always started late and the
-// car usually drove off first (77 timeouts in one tester's 14 minutes, issue #11). Warping in is what players expect;
-// the climb-out (leave_vehicle) stays, since the car is stopping then.
-constexpr bool kAnimateEntry = false;
+// The climb-in starts when the real player starts getting in (PlayerState::kEntering, from GET_CAR_CHAR_IS_USING), not
+// once they're seated: started that late it always lagged and the car drove off first (77 timeouts in one tester's 14
+// minutes, issue #11). A puppet that wasn't already climbing in when its player sits down is warped in.
+constexpr bool kAnimateEntry = true;
 bool enter_tasks_known() { return kAnimateEntry && kTaskEnterCarAsDriver != 0 && kTaskEnterCarAsPassenger != 0; }
 
 float angle_diff(float a, float b) { return std::fabs(std::fmod(a - b + 540.0f, 360.0f) - 180.0f); }
@@ -325,6 +325,24 @@ void Puppet::drive_animated(const PlayerState& t, std::uint32_t now_ms) {
   phase_ = ms == n::MoveState::Walk ? "walking" : ms == n::MoveState::Run ? "running" : "sprinting";
 }
 
+bool Puppet::enter(n::Vehicle vehicle, std::int8_t seat) {
+  if (!ped_ || !vehicle || vehicle_) return false;
+  if (enter_veh_ == vehicle) {
+    phase_ = "entering";
+    return true; // the climb-in runs; sit_in finishes it once the player is seated
+  }
+  if (!can_animate_enter(vehicle, seat)) return false; // too far or a taken seat: keep walking with the player
+  n::ClearCharTasks(ped_);
+  if (seat == n::kDriverSeat)
+    n::invoke(kTaskEnterCarAsDriver, ped_, vehicle, 4000);
+  else
+    n::invoke(kTaskEnterCarAsPassenger, ped_, vehicle, 4000, static_cast<std::uint32_t>(seat));
+  enter_veh_ = vehicle, enter_seat_ = seat, enter_since_ = n::GetGameTimer();
+  action_ = Action::None;
+  phase_ = "entering";
+  return true;
+}
+
 bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat) {
   if (!ped_ || !vehicle) return false;
   if (vehicle_ == vehicle && seat_ == seat && n::IsCharInCar(ped_, vehicle) && !leaving_) return true;
@@ -334,33 +352,24 @@ bool Puppet::sit_in(n::Vehicle vehicle, std::int8_t seat) {
     n::FreezeCharPosition(ped_, false);
     n::SetCharCollision(ped_, true);
   }
-  const std::uint32_t now = n::GetGameTimer();
-  if (enter_veh_ == vehicle && enter_seat_ == seat) {
-    if (!n::IsCharInCar(ped_, vehicle)) {
-      // Still walking to the door / climbing in. Give up on a car that sped off, or on the timeout.
-      if (now - enter_since_ < kEnterTimeoutMs && n::DoesVehicleExist(vehicle) &&
-          n::GetCarSpeed(vehicle) < kEnterMaxCarSpeed) {
-        phase_ = "entering";
-        return false;
-      }
-      log::info("Puppet enter car timed out (seat {}); warping in", seat);
-    } else { // the climb-in finished: seated by the task, nothing to warp
+  // Climbing in since its player started getting in: let it finish, unless the car moves off or it takes too long.
+  if (enter_veh_ == vehicle) {
+    if (n::IsCharInCar(ped_, vehicle)) {
       enter_veh_ = 0;
-      vehicle_ = vehicle, seat_ = seat;
-      action_ = Action::None;
-      phase_ = seat == n::kDriverSeat ? "driving" : "passenger";
-      return true;
+      if (seat == enter_seat_) {
+        vehicle_ = vehicle, seat_ = seat;
+        action_ = Action::None;
+        phase_ = seat == n::kDriverSeat ? "driving" : "passenger";
+        return true;
+      }
+      // In, but the player took another seat than we guessed: the warp below moves it.
+    } else if (n::GetGameTimer() - enter_since_ < kEnterTimeoutMs && n::DoesVehicleExist(vehicle) &&
+               n::GetCarSpeed(vehicle) < kEnterMaxCarSpeed) {
+      phase_ = "entering";
+      return false;
+    } else {
+      log::info("Puppet enter car took too long (seat {}); warping in", seat);
     }
-  } else if (can_animate_enter(vehicle, seat)) {
-    n::ClearCharTasks(ped_);
-    if (seat == n::kDriverSeat)
-      n::invoke(kTaskEnterCarAsDriver, ped_, vehicle, 3000);
-    else
-      n::invoke(kTaskEnterCarAsPassenger, ped_, vehicle, 3000, static_cast<std::uint32_t>(seat));
-    enter_veh_ = vehicle, enter_seat_ = seat, enter_since_ = now;
-    action_ = Action::None;
-    phase_ = "entering";
-    return false;
   }
   enter_veh_ = 0;
   n::ClearCharTasks(ped_);

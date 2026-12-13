@@ -47,11 +47,13 @@ class Puppet {
   // Session settings: can our player lock on to this partner; is their map blip shown.
   void apply_settings(bool targetable, bool blip_visible, bool damageable);
 
-  // Seats the puppet in `vehicle` (seat -1 = driver) if it isn't already there; while
-  // seated, don't call drive(). Returns true once seated. Near a (nearly) still car the puppet walks to it and
-  // climbs in, which takes a moment: keep calling every frame (false meanwhile); it warps in after a timeout, and
-  // at once for a far or moving car.
+  // Its player is seated in `vehicle` (seat -1 = driver): seats the puppet if it isn't there already; while seated,
+  // don't call drive(). Returns true once seated. A climb-in started by enter() gets a moment to finish (false
+  // meanwhile; keep calling every frame); otherwise, or if it takes too long or the car moves off, it warps in.
   bool sit_in(natives::Vehicle vehicle, std::int8_t seat);
+  // Every frame while its player is getting into `vehicle` (PlayerState::kEntering): starts the climb-in when the
+  // puppet is close enough. false: not climbing in (too far, seat taken): keep driving it on foot.
+  bool enter(natives::Vehicle vehicle, std::int8_t seat);
   // Takes the puppet out of any vehicle, onto `at`: climbs out, and warps if that takes too long. Call every frame
   // while in_vehicle() and the remote player isn't; in_vehicle() turns false once it's out (drive() waits till then).
   void leave_vehicle(const natives::Vector3& at);

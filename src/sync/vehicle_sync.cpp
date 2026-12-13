@@ -41,7 +41,29 @@ std::optional<VehicleState> VehicleSync::capture_local(n::Ped me, std::uint8_t m
                                                        std::uint32_t now_ms, const PuppetLookup& puppet_of) {
   s.vehicle_id = kNoVehicle;
   s.seat = n::kDriverSeat;
-  if (!s.in_vehicle) return std::nullopt;
+  if (!s.in_vehicle) {
+    // Getting in (GET_CAR_CHAR_IS_USING names the car being entered): say which car and seat now, so copies of us
+    // climb in at the same time. The seat is a guess: the driver's if it's free, else the first free passenger seat.
+    n::Vehicle v = 0;
+    n::invoke(0x1B067237, me, &v); // GET_CAR_CHAR_IS_USING
+    if (!v || !n::DoesVehicleExist(v)) return std::nullopt;
+    s.flags |= PlayerState::kEntering;
+    if (n::GetDriverOfCar(v)) {
+      const std::uint32_t max = n::GetMaximumNumberOfPassengers(v);
+      for (std::uint32_t i = 0; i < max && i < 8; ++i)
+        if (n::IsCarPassengerSeatFree(v, i)) {
+          s.seat = static_cast<std::int8_t>(i);
+          break;
+        }
+    }
+    for (const auto& [id, r] : remotes_)
+      if (r.handle == v) {
+        s.vehicle_id = id;
+        return std::nullopt;
+      }
+    s.vehicle_id = local_id_for(v, my_id);
+    return std::nullopt;
+  }
 
   const n::Vehicle v = n::StoreCarCharIsInNoSave(me);
   if (!v || !n::DoesVehicleExist(v)) return std::nullopt;

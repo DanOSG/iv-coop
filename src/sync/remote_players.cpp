@@ -69,6 +69,7 @@
 #include "sync/ambient_sync.h"
 #include "sync/entity_sync.h"
 #include "sync/vehicle_sync.h"
+#include "sync/wanted_sync.h"
 
 namespace ivc::coop {
 namespace {
@@ -1040,6 +1041,7 @@ void tick() {
 
   std::vector<RemoteStatus> remotes;
   std::vector<invasion::Player> inv_players; // for sync/invasion
+  std::vector<wanted_sync::Partner> wanted_partners;
   team_fire::tick(); // rounds we fired this frame (hits on player-ped partners)
   for (auto& [id, r] : g_remotes) {
     float dist = 0;
@@ -1061,9 +1063,10 @@ void tick() {
         const bool down = (smp->flags & sync::PlayerState::kDowned) != 0;
         const n::Vehicle veh = g_vehicles.handle_for(smp->vehicle_id);
         ip.ped = r.puppet.ped(), ip.car = veh;
-        if (veh) {
+        const bool entering = (smp->flags & sync::PlayerState::kEntering) != 0;
+        if (veh && !(entering && !r.puppet.enter(veh, smp->seat))) {
           r.pose.up(r.puppet.ped());
-          r.puppet.sit_in(veh, smp->seat);
+          if (!entering) r.puppet.sit_in(veh, smp->seat); // seated: finish the climb-in, or warp in
         } else {
           // On foot, or their car hasn't arrived here yet: follow their position on foot.
           if (r.puppet.in_vehicle()) r.puppet.leave_vehicle(at);
@@ -1131,7 +1134,9 @@ void tick() {
                        r.wanted});
     ip.dead = r.dead, ip.downed = r.downed;
     inv_players.push_back(ip);
+    if (r.puppet.spawned()) wanted_partners.push_back({id, r.puppet.ped(), r.wanted, enemy});
   }
+  if (active) wanted_sync::tick(wanted_partners);
 
   // Combat: damage our player took from a puppet's local bullets is undone; the shooter
   // reports the real hit (which arrives as a Damage message below).

@@ -37,6 +37,9 @@ struct PlayerState {
   static constexpr std::uint8_t kDowned = 4; // down, waiting for a revive (sync/downed)
   static constexpr std::uint8_t kRagdoll = 8; // knocked over (vehicle, explosion, fall...): copies ragdoll too
   static constexpr std::uint8_t kOnFire = 16;
+  // Getting into vehicle_id / seat (not in yet): copies start their climb-in at the same moment. Older builds don't
+  // know the bit and just seat the copy a moment early.
+  static constexpr std::uint8_t kEntering = 32;
 
   // Outfit (M6d): drawable + texture variation for each of the 11 ped components.
   std::uint8_t drawable[11] = {};

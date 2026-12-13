@@ -123,6 +123,7 @@ add_library(iv-coop SHARED
   src/sync/cutscene_double.cpp
   src/sync/puppet.cpp
   src/sync/remote_players.cpp
+  src/sync/wanted_sync.cpp
   src/sync/vehicle_sync.cpp
   src/sync/downed.cpp
   src/sync/invasion.cpp
